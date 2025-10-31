@@ -4,7 +4,7 @@ use axum::{
     Router,
 };
 use axum_test::TestServer;
-use compactor::{AppState, health_handler, index_handler, ready_handler};
+use compactor::{AppState, health_handler, index_handler, ready_handler, memory_handler, compact_handler};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
@@ -38,6 +38,29 @@ async fn test_health_endpoint() {
 }
 
 #[tokio::test]
+async fn test_memory_endpoint() {
+    // Create a test server with the memory handler
+    let app = Router::new()
+        .route("/memory", get(memory_handler));
+
+    let server = TestServer::new(app).unwrap();
+
+    // Test the memory endpoint
+    let response = server.get("/memory").await;
+
+    assert_eq!(response.status_code(), StatusCode::OK);
+
+    let memory_info: serde_json::Value = response.json();
+    assert!(memory_info["rss_bytes"].is_string());
+    assert!(memory_info["rss_kb"].is_string());
+    assert!(memory_info["rss_mb"].is_string());
+    assert!(memory_info["virtual_bytes"].is_string());
+    assert!(memory_info["virtual_kb"].is_string());
+    assert!(memory_info["virtual_mb"].is_string());
+    assert!(memory_info["cpu_usage_percent"].is_string());
+}
+
+#[tokio::test]
 async fn test_ready_endpoint_redis_connected() {
     let mut mock_redis = MockRedisOpsImpl::new();
     mock_redis.expect_ping().returning(|| Ok("PONG".to_string()));
@@ -46,6 +69,7 @@ async fn test_ready_endpoint_redis_connected() {
         .route("/ready", get(ready_handler))
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
+            compactor: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -70,6 +94,7 @@ async fn test_index_endpoint_success() {
         .route("/index", post(index_handler))
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
+            compactor: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -102,6 +127,7 @@ async fn test_index_endpoint_with_headers() {
         .route("/index", post(index_handler))
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
+            compactor: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -139,6 +165,7 @@ async fn test_index_endpoint_empty_body() {
         .route("/index", post(index_handler))
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
+            compactor: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -167,6 +194,7 @@ async fn test_endpoints_not_found() {
         .route("/index", post(index_handler))
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
+            compactor: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -178,4 +206,26 @@ async fn test_endpoints_not_found() {
     // Test wrong method
     let response = server.post("/health").await;
     assert_eq!(response.status_code(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn test_compact_endpoint_no_compactor() {
+    let mock_redis = MockRedisOpsImpl::new();
+
+    let app = Router::new()
+        .route("/compact", post(compact_handler))
+        .with_state(AppState {
+            redis_ops: Arc::new(Mutex::new(mock_redis)),
+            compactor: None,
+        });
+
+    let server = TestServer::new(app).unwrap();
+
+    // Test compact endpoint when no compactor is available
+    let response = server.post("/compact").await;
+    assert_eq!(response.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let json_response: Value = response.json();
+    assert_eq!(json_response["status"], "error");
+    assert_eq!(json_response["message"], "Compactor not available");
 }

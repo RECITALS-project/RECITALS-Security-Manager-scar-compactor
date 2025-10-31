@@ -138,6 +138,35 @@ impl FileCompactor {
         Ok(())
     }
 
+    pub async fn trigger_compaction(&self) -> Result<String> {
+        info!("Manual compaction triggered via API");
+        if self
+            .compaction_lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            let start_time = std::time::Instant::now();
+            let result = self.compact_files(false).await;
+            self.compaction_lock.store(false, Ordering::Release);
+
+            match result {
+                Ok(_) => {
+                    let duration = start_time.elapsed();
+                    info!("Manual compaction completed successfully in {:?}", duration);
+                    Ok(format!("Compaction completed successfully in {:?}", duration))
+                }
+                Err(e) => {
+                    let duration = start_time.elapsed();
+                    warn!("Manual compaction failed in {:?}: {}", duration, e);
+                    Err(e)
+                }
+            }
+        } else {
+            info!("Manual compaction skipped - another compaction is already running");
+            Ok("Compaction already in progress".to_string())
+        }
+    }
+
     pub async fn run_short_compaction_task(&self) -> Result<()> {
         info!("✅ Background bucket short compaction task started.");
 
@@ -192,7 +221,7 @@ impl FileCompactor {
         Ok(())
     }
 
-    async fn compact_files(&self, only_new: bool) -> Result<()> {
+    pub async fn compact_files(&self, only_new: bool) -> Result<()> {
         info!("Checking for files to compact...");
 
         if self.config.bucket_store.is_none() {

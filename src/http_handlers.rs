@@ -6,7 +6,7 @@ use axum::{
 };
 use redis::Commands;
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::{sync::{Arc, Mutex}};
 use sysinfo::System;
 use tracing::debug;
 
@@ -20,6 +20,7 @@ pub trait RedisOps: Send + Sync {
 #[derive(Clone)]
 pub struct AppState {
     pub redis_ops: Arc<Mutex<dyn RedisOps>>,
+    pub compactor: Option<Arc<crate::compactor::FileCompactor>>,
 }
 
 pub struct RealRedisOps {
@@ -210,4 +211,93 @@ pub async fn version_handler() -> impl IntoResponse {
         "host_id": host_id
     });
     (StatusCode::OK, Json(response))
+}
+
+// HTTP endpoint handler for /memory
+pub async fn memory_handler() -> impl IntoResponse {
+    let start_time = chrono::Utc::now();
+
+    let memory_info = mem_info();
+
+    let duration = chrono::Utc::now() - start_time;
+    tracing::info!(
+        "/memory responded in {:?} - Memory usage report",
+        duration
+    );
+
+    (StatusCode::OK, Json(memory_info))
+}
+
+fn mem_info() -> std::collections::HashMap<String, String> {
+    // Get detailed memory usage using sysinfo
+    let memory_info = match sysinfo::get_current_pid() {
+        Ok(pid) => {
+            let mut sys = System::new();
+            sys.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[pid]),
+                true,
+                sysinfo::ProcessRefreshKind::everything(),
+            );
+            sys.process(pid)
+                .map(|p| {
+                    let memory_bytes = p.memory();
+                    let virtual_memory_bytes = p.virtual_memory();
+                    let memory_kb = memory_bytes / 1024;
+                    let virtual_memory_kb = virtual_memory_bytes / 1024;
+                    let memory_mb = memory_kb as f64 / 1024.0;
+                    let virtual_memory_mb = virtual_memory_kb as f64 / 1024.0;
+
+                    let mut memory_info = std::collections::HashMap::new();
+                    memory_info.insert("rss_bytes".into(), memory_bytes.to_string());
+                    memory_info.insert("rss_kb".into(), memory_kb.to_string());
+                    memory_info.insert("rss_mb".into(), format!("{:.2}", memory_mb));
+                    memory_info.insert("virtual_bytes".into(), virtual_memory_bytes.to_string());
+                    memory_info.insert("virtual_kb".into(), virtual_memory_kb.to_string());
+                    memory_info.insert("virtual_mb".into(), format!("{:.2}", virtual_memory_mb));
+                    memory_info.insert("cpu_usage_percent".into(), format!("{:.1}", p.cpu_usage()));
+                    memory_info
+                })
+                .unwrap_or_else(|| {
+                    let mut hm = std::collections::HashMap::new();
+                    hm.insert("error".to_string(), "Failed to get process memory info".to_string());
+                    hm
+                })
+        }
+        Err(_) => {
+            let mut hm = std::collections::HashMap::new();
+            hm.insert("error".to_string(), "Failed to get current PID".to_string());
+            hm
+        },
+    };
+    memory_info
+}
+
+// HTTP endpoint handler for /compact
+pub async fn compact_handler(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(compactor) = &state.compactor {
+        match compactor.trigger_compaction().await {
+            Ok(message) => {
+                let memory_info = mem_info();
+                let response = json!({
+                    "status": "success",
+                    "message": message,
+                    "memory_info": memory_info
+                });
+                (StatusCode::OK, Json(response))
+            }
+            Err(e) => {
+                let response = json!({
+                    "status": "error",
+                    "message": format!("Compaction failed: {}", e)
+                });
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
+            }
+        }
+    } else {
+        let response = json!({
+            "status": "error",
+            "message": "Compactor not available"
+        });
+        (StatusCode::SERVICE_UNAVAILABLE, Json(response))
+    }
 }

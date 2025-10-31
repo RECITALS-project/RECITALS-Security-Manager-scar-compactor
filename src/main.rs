@@ -33,7 +33,7 @@ use crate::config::load_config;
 use crate::compactor::FileCompactor;
 use crate::memory_monitor::MemoryMonitor;
 use crate::bucket_info_store::run_bucket_info_store_task;
-use crate::http_handlers::{AppState, health_handler, index_handler, ready_handler, version_handler, RealRedisOps};
+use crate::http_handlers::{AppState, health_handler, index_handler, ready_handler, version_handler, memory_handler, compact_handler, RealRedisOps};
 use std::sync::Mutex;
 
 // Function to start the HTTP server
@@ -41,16 +41,19 @@ async fn run_http_server(
     redis_url: String,
     http_addr: SocketAddr,
     running: Arc<AtomicBool>,
+    compactor: Option<Arc<FileCompactor>>,
 ) -> Result<()> {
     let client = redis::Client::open(redis_url.as_str())?;
     let redis_ops = Arc::new(Mutex::new(RealRedisOps { client }));
-    let state = AppState { redis_ops };
+    let state = AppState { redis_ops, compactor: compactor.clone() };
     
     let app = Router::new()
         .route("/index", post(index_handler))
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/version", get(version_handler))
+        .route("/memory", get(memory_handler))
+        .route("/compact", post(compact_handler)) 
         .with_state(state);
     
     info!("HTTP server listening on {}", http_addr);
@@ -232,7 +235,7 @@ async fn main() -> Result<()> {
                     let redis_url_clone = redis_url.clone();
                     let running_clone = running.clone();
                     Some(tokio::spawn(async move {
-                        if let Err(e) = run_http_server(redis_url_clone, http_addr, running_clone).await {
+                        if let Err(e) = run_http_server(redis_url_clone, http_addr, running_clone, Some(compactor.clone())).await {
                             tracing::error!("HTTP server task failed: {}", e);
                         }
                     }))
