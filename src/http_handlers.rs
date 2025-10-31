@@ -5,10 +5,11 @@ use axum::{
     Json,
 };
 use redis::Commands;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use std::{sync::{Arc, Mutex}};
 use sysinfo::System;
 use tracing::debug;
+use utoipa::ToSchema;
 
 #[cfg_attr(test, mockall::automock)]
 pub trait RedisOps: Send + Sync {
@@ -39,7 +40,50 @@ impl RedisOps for RealRedisOps {
     }
 }
 
+// Response schemas for OpenAPI documentation
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct HealthResponse {
+    pub status: String,
+    pub description: String,
+    pub memory_mb: String,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct ReadyResponse {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redis: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct VersionResponse {
+    pub version: String,
+    pub host_id: String,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct CompactResponse {
+    pub status: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_info: Option<std::collections::HashMap<String, String>>,
+}
+
 // HTTP endpoint handler for /index
+#[utoipa::path(
+    post,
+    path = "/index",
+    request_body(content = Vec<u8>, description = "Data to index", content_type = "application/octet-stream"),
+    responses(
+        (status = 200, description = "Data indexed successfully", body = String),
+        (status = 500, description = "Internal server error", body = String)
+    ),
+    tag = "data"
+)]
 pub async fn index_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -122,6 +166,14 @@ pub async fn index_handler(
 }
 
 // HTTP endpoint handler for /health
+#[utoipa::path(
+    get,
+    path = "/health",
+    responses(
+        (status = 200, description = "Service is healthy", body = HealthResponse)
+    ),
+    tag = "health"
+)]
 pub async fn health_handler() -> impl IntoResponse {
     let start_time = chrono::Utc::now();
 
@@ -150,16 +202,25 @@ pub async fn health_handler() -> impl IntoResponse {
         duration, memory_mb
     );
 
-    let response = json!({
-        "status": "ok",
-        "description": "Service is healthy",
-        "memory_mb": format!("{:.2}", memory_mb)
-    });
+    let response = HealthResponse {
+        status: "ok".to_string(),
+        description: "Service is healthy".to_string(),
+        memory_mb: format!("{:.2}", memory_mb),
+    };
 
     (StatusCode::OK, Json(response))
 }
 
 // HTTP endpoint handler for /ready
+#[utoipa::path(
+    get,
+    path = "/ready",
+    responses(
+        (status = 200, description = "Service is ready", body = ReadyResponse),
+        (status = 503, description = "Service is not ready", body = ReadyResponse)
+    ),
+    tag = "health"
+)]
 pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
     let start_time = chrono::Utc::now();
 
@@ -173,47 +234,67 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
                 let duration = chrono::Utc::now() - start_time;
                 tracing::info!("/ready responded in {:?} - Compactor is ready.", duration);
 
-                let response = json!({
-                    "status": "ready",
-                    "redis": "connected"
-                });
+                let response = ReadyResponse {
+                    status: "ready".to_string(),
+                    redis: Some("connected".to_string()),
+                    error: None,
+                    detail: None,
+                };
 
                 (StatusCode::OK, Json(response))
             }
             Err(e) => {
                 tracing::error!("/ready check failed: Redis ping failed: {}", e);
-                let response = json!({
-                    "status": "not ready",
-                    "error": "Redis ping failed",
-                    "detail": format!("{}", e)
-                });
+                let response = ReadyResponse {
+                    status: "not ready".to_string(),
+                    redis: None,
+                    error: Some("Redis ping failed".to_string()),
+                    detail: Some(format!("{}", e)),
+                };
                 (StatusCode::SERVICE_UNAVAILABLE, Json(response))
             }
         },
         Err(e) => {
             tracing::error!("/ready check failed: Failed to lock Redis ops: {}", e);
-            let response = json!({
-                "status": "not ready",
-                "error": "Failed to lock Redis ops",
-                "detail": format!("{}", e)
-            });
+            let response = ReadyResponse {
+                status: "not ready".to_string(),
+                redis: None,
+                error: Some("Failed to lock Redis ops".to_string()),
+                detail: Some(format!("{}", e)),
+            };
             (StatusCode::SERVICE_UNAVAILABLE, Json(response))
         }
     }
 }
 
 // HTTP endpoint handler for /version
+#[utoipa::path(
+    get,
+    path = "/version",
+    responses(
+        (status = 200, description = "Returns service version and host information", body = VersionResponse)
+    ),
+    tag = "info"
+)]
 pub async fn version_handler() -> impl IntoResponse {
     let version = env!("CARGO_PKG_VERSION");
     let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
-    let response = json!({
-        "version": version,
-        "host_id": host_id
-    });
+    let response = VersionResponse {
+        version: version.to_string(),
+        host_id,
+    };
     (StatusCode::OK, Json(response))
 }
 
 // HTTP endpoint handler for /memory
+#[utoipa::path(
+    get,
+    path = "/memory",
+    responses(
+        (status = 200, description = "Returns detailed memory usage statistics")
+    ),
+    tag = "info"
+)]
 pub async fn memory_handler() -> impl IntoResponse {
     let start_time = chrono::Utc::now();
 
@@ -273,31 +354,43 @@ fn mem_info() -> std::collections::HashMap<String, String> {
 }
 
 // HTTP endpoint handler for /compact
+#[utoipa::path(
+    post,
+    path = "/compact",
+    responses(
+        (status = 200, description = "Compaction triggered successfully", body = CompactResponse),
+        (status = 500, description = "Compaction failed", body = CompactResponse),
+        (status = 503, description = "Compactor not available", body = CompactResponse)
+    ),
+    tag = "operations"
+)]
 pub async fn compact_handler(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(compactor) = &state.compactor {
         match compactor.trigger_compaction().await {
             Ok(message) => {
                 let memory_info = mem_info();
-                let response = json!({
-                    "status": "success",
-                    "message": message,
-                    "memory_info": memory_info
-                });
+                let response = CompactResponse {
+                    status: "success".to_string(),
+                    message,
+                    memory_info: Some(memory_info),
+                };
                 (StatusCode::OK, Json(response))
             }
             Err(e) => {
-                let response = json!({
-                    "status": "error",
-                    "message": format!("Compaction failed: {}", e)
-                });
+                let response = CompactResponse {
+                    status: "error".to_string(),
+                    message: format!("Compaction failed: {}", e),
+                    memory_info: None,
+                };
                 (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
             }
         }
     } else {
-        let response = json!({
-            "status": "error",
-            "message": "Compactor not available"
-        });
-        (StatusCode::SERVICE_UNAVAILABLE, Json(response))
+        let response = CompactResponse {
+            status: "error".to_string(),
+            message: "Compactor not available".to_string(),
+            memory_info: None,
+        };
+                (StatusCode::SERVICE_UNAVAILABLE, Json(response))
     }
 }

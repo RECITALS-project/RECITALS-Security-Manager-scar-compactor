@@ -28,13 +28,46 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::info;
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 
 use crate::config::load_config;
 use crate::compactor::FileCompactor;
 use crate::memory_monitor::MemoryMonitor;
 use crate::bucket_info_store::run_bucket_info_store_task;
-use crate::http_handlers::{AppState, health_handler, index_handler, ready_handler, version_handler, memory_handler, compact_handler, RealRedisOps};
+use crate::http_handlers::{
+    AppState, health_handler, index_handler, ready_handler, version_handler, 
+    memory_handler, compact_handler, RealRedisOps,
+    HealthResponse, ReadyResponse, VersionResponse, CompactResponse,
+};
 use std::sync::Mutex;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        http_handlers::health_handler,
+        http_handlers::ready_handler,
+        http_handlers::version_handler,
+        http_handlers::memory_handler,
+        http_handlers::compact_handler,
+        http_handlers::index_handler,
+    ),
+    components(
+        schemas(HealthResponse, ReadyResponse, VersionResponse, CompactResponse)
+    ),
+    tags(
+        (name = "health", description = "Health and readiness endpoints"),
+        (name = "info", description = "Service information endpoints"),
+        (name = "operations", description = "Compaction operations"),
+        (name = "data", description = "Data ingestion endpoints")
+    ),
+    info(
+        title = "Compactor API",
+        version = "0.1.4",
+        description = "Parquet file compactor service API",
+    )
+)]
+struct ApiDoc;
 
 // Function to start the HTTP server
 async fn run_http_server(
@@ -48,6 +81,7 @@ async fn run_http_server(
     let state = AppState { redis_ops, compactor: compactor.clone() };
     
     let app = Router::new()
+        .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .route("/index", post(index_handler))
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
@@ -57,6 +91,7 @@ async fn run_http_server(
         .with_state(state);
     
     info!("HTTP server listening on {}", http_addr);
+    info!("Swagger UI available at http://{}/docs", http_addr);
     
     let listener = tokio::net::TcpListener::bind(http_addr).await?;
     
