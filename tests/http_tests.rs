@@ -91,7 +91,6 @@ async fn test_index_endpoint_success() {
     let response_text = response.text();
     assert!(response_text.contains("Indexed"));
     assert!(response_text.contains("bytes from 192.168.1.100"));
-    assert!(response_text.contains("x-request-id: test-request-123"));
 }
 
 #[tokio::test]
@@ -129,7 +128,6 @@ async fn test_index_endpoint_with_headers() {
     assert!(response_text.contains("Indexed"));
     assert!(response_text.contains("bytes from 10.0.0.1"));
     assert!(response_text.contains("host: localhost:8080"));
-    assert!(response_text.contains("x-request-id: req-456"));
 }
 
 #[tokio::test]

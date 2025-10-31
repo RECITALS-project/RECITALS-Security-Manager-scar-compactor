@@ -52,10 +52,27 @@ pub async fn index_handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown");
 
-    // Extract all headers for logging
-    let selected_headers: Vec<(String, String)> = headers
+    // Extract specific headers for logging
+    let header_names = [
+        ("host", "host"),
+        ("x-real-ip", "ip"),
+        ("content-length", "length"),
+        ("metago-agentid", "agentid"),
+        ("metago-format", "format"),
+        ("metago-host", "host"),
+        ("metago-index", "index"),
+        ("metago-source", "source"),
+        ("metago-sourcetype", "sourcetype"),
+    ];
+    
+    let selected_headers: Vec<(String, String)> = header_names
         .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .filter_map(|&(name, alias)| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| (alias.to_string(), v.to_string()))
+        })
         .collect();
 
     let redis_channel = "input";
