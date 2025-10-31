@@ -37,6 +37,7 @@ build:
 
 test:
   stage: test
+  image: dregistry.pdmfc.com/rust:1.91
   script:
     - |
       set -e
