@@ -93,7 +93,7 @@ spec:
             - name: REDIS_PORT
               value: "6379"
       imagePullSecrets:
-        - name: gitlab-registry-auth
+        - name: gitlab-registry-auth-pdm
       volumes:
         - name: data-volume-dev
           hostPath:
