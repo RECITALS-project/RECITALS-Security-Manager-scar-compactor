@@ -1,7 +1,8 @@
 # This is a GitLab CI/CD configuration file for the scar compactor
 # (aka Scar) project.
 stages:          
-  - build_and_test
+  - build
+  - test
   - deploy
 
 variables:
