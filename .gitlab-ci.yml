@@ -47,6 +47,9 @@ build:
 test:
   stage: test
   image: $BASE_IMAGE
+  needs:
+    - job: build
+      artifacts: false
   script:
     - |
       set -e
