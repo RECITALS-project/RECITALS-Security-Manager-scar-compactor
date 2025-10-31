@@ -46,6 +46,7 @@ pub struct HealthResponse {
     pub status: String,
     pub description: String,
     pub memory_mb: String,
+    pub host_id: String,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -57,6 +58,8 @@ pub struct ReadyResponse {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -68,6 +71,7 @@ pub struct VersionResponse {
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct CompactResponse {
     pub status: String,
+    pub host_id: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_info: Option<std::collections::HashMap<String, String>>,
@@ -201,9 +205,11 @@ pub async fn health_handler() -> impl IntoResponse {
         "/health responded in {:?} - Compactor health check: Memory usage: {:.2} MB.",
         duration, memory_mb
     );
+    let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
 
     let response = HealthResponse {
         status: "ok".to_string(),
+        host_id: host_id,
         description: "Service is healthy".to_string(),
         memory_mb: format!("{:.2}", memory_mb),
     };
@@ -239,6 +245,7 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
                     redis: Some("connected".to_string()),
                     error: None,
                     detail: None,
+                    host_id: Some(std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string())),
                 };
 
                 (StatusCode::OK, Json(response))
@@ -250,6 +257,7 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
                     redis: None,
                     error: Some("Redis ping failed".to_string()),
                     detail: Some(format!("{}", e)),
+                    host_id: Some(std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string())),
                 };
                 (StatusCode::SERVICE_UNAVAILABLE, Json(response))
             }
@@ -261,6 +269,7 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
                 redis: None,
                 error: Some("Failed to lock Redis ops".to_string()),
                 detail: Some(format!("{}", e)),
+                host_id: Some(std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string())),
             };
             (StatusCode::SERVICE_UNAVAILABLE, Json(response))
         }
@@ -298,13 +307,15 @@ pub async fn version_handler() -> impl IntoResponse {
 pub async fn memory_handler() -> impl IntoResponse {
     let start_time = chrono::Utc::now();
 
-    let memory_info = mem_info();
+    let mut memory_info = mem_info();
 
     let duration = chrono::Utc::now() - start_time;
     tracing::info!(
         "/memory responded in {:?} - Memory usage report",
         duration
     );
+    let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
+    memory_info.insert("host_id".to_string(), host_id);
 
     (StatusCode::OK, Json(memory_info))
 }
@@ -365,12 +376,15 @@ fn mem_info() -> std::collections::HashMap<String, String> {
     tag = "operations"
 )]
 pub async fn compact_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
+    
     if let Some(compactor) = &state.compactor {
         match compactor.trigger_compaction().await {
             Ok(message) => {
                 let memory_info = mem_info();
                 let response = CompactResponse {
                     status: "success".to_string(),
+                    host_id,
                     message,
                     memory_info: Some(memory_info),
                 };
@@ -378,6 +392,7 @@ pub async fn compact_handler(State(state): State<AppState>) -> impl IntoResponse
             }
             Err(e) => {
                 let response = CompactResponse {
+                    host_id,
                     status: "error".to_string(),
                     message: format!("Compaction failed: {}", e),
                     memory_info: None,
@@ -388,6 +403,7 @@ pub async fn compact_handler(State(state): State<AppState>) -> impl IntoResponse
     } else {
         let response = CompactResponse {
             status: "error".to_string(),
+            host_id,
             message: "Compactor not available".to_string(),
             memory_info: None,
         };
