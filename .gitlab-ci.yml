@@ -59,7 +59,7 @@ deploy:
   script:
     - echo "Deploying to Kubernetes"
     - kubectl apply -f k8s/compactor.yaml
-    - kubectl -n it6g rollout restart deployment/compactor
+    - kubectl -n it6g rollout restart daemonset/compactor
   tags:
     - k8s-it6g-gitlab-runner
   rules:
@@ -76,7 +76,7 @@ deploy_dev:
   script:
     - echo "Deploying to Kubernetes"
     - kubectl apply -f k8s/compactor-dev.yaml
-    - kubectl -n it6g rollout restart deployment/compactor-dev
+    - kubectl -n it6g rollout restart daemonset/compactor-dev
   tags:
     - k8s-it6g-gitlab-runner
   rules:
