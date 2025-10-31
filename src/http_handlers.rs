@@ -6,12 +6,35 @@ use axum::{
 };
 use redis::Commands;
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use sysinfo::System;
 use tracing::debug;
 
+#[cfg_attr(test, mockall::automock)]
+pub trait RedisOps: Send + Sync {
+    fn lpush(&mut self, channel: &str, data: &[u8]) -> Result<i32, redis::RedisError>;
+    fn ping(&mut self) -> Result<String, redis::RedisError>;
+}
+
 #[derive(Clone)]
 pub struct AppState {
-    pub redis_url: String,
+    pub redis_ops: Arc<Mutex<dyn RedisOps>>,
+}
+
+pub struct RealRedisOps {
+    pub client: redis::Client,
+}
+
+impl RedisOps for RealRedisOps {
+    fn lpush(&mut self, channel: &str, data: &[u8]) -> Result<i32, redis::RedisError> {
+        let mut conn = self.client.get_connection()?;
+        conn.lpush(channel, data)
+    }
+
+    fn ping(&mut self) -> Result<String, redis::RedisError> {
+        let mut conn = self.client.get_connection()?;
+        redis::cmd("PING").query(&mut conn)
+    }
 }
 
 // HTTP endpoint handler for /index
@@ -46,40 +69,26 @@ pub async fn index_handler(
     let data_len = body.len();
 
     // Push data to Redis
-    match redis::Client::open(state.redis_url.as_str()) {
-        Ok(client) => {
-            match client.get_connection() {
-                Ok(mut conn) => {
-                    let data_vec = body.to_vec();
-                    match conn.lpush::<_, _, i32>(redis_channel, &data_vec) {
-                        Ok(_) => {
-                            debug!("Published data to Redis channel '{}'.", redis_channel);
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to publish data to Redis: {}", e);
-                            let duration = chrono::Utc::now() - start_time;
-                            let msg = format!(
-                                "Failed to queue data from {} in {:?}. Error: {}",
-                                source, duration, e
-                            );
-                            return (StatusCode::INTERNAL_SERVER_ERROR, msg);
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Failed to get Redis connection: {}", e);
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed to connect to Redis: {}", e),
-                    );
-                }
+    match state.redis_ops.lock() {
+        Ok(mut redis_ops) => match redis_ops.lpush(redis_channel, &body) {
+            Ok(_) => {
+                debug!("Published data to Redis channel '{}'.", redis_channel);
             }
-        }
+            Err(e) => {
+                tracing::error!("Failed to publish data to Redis: {}", e);
+                let duration = chrono::Utc::now() - start_time;
+                let msg = format!(
+                    "Failed to queue data from {} in {:?}. Error: {}",
+                    source, duration, e
+                );
+                return (StatusCode::INTERNAL_SERVER_ERROR, msg);
+            }
+        },
         Err(e) => {
-            tracing::error!("Failed to create Redis client: {}", e);
+            tracing::error!("Failed to lock Redis ops: {}", e);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to create Redis client: {}", e),
+                format!("Failed to lock Redis ops: {}", e),
             );
         }
     }
@@ -147,50 +156,34 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
     tokio::time::sleep(tokio::time::Duration::from_micros(10)).await;
 
     // Check if Redis is available
-    match redis::Client::open(state.redis_url.as_str()) {
-        Ok(client) => {
-            match client.get_connection() {
-                Ok(mut conn) => {
-                    // Ping Redis to verify connectivity
-                    match redis::cmd("PING").query::<String>(&mut conn) {
-                        Ok(_) => {
-                            let duration = chrono::Utc::now() - start_time;
-                            tracing::info!("/ready responded in {:?} - Compactor is ready.", duration);
+    match state.redis_ops.lock() {
+        Ok(mut redis_ops) => match redis_ops.ping() {
+            Ok(_) => {
+                let duration = chrono::Utc::now() - start_time;
+                tracing::info!("/ready responded in {:?} - Compactor is ready.", duration);
 
-                            let response = json!({
-                                "status": "ready",
-                                "redis": "connected"
-                            });
+                let response = json!({
+                    "status": "ready",
+                    "redis": "connected"
+                });
 
-                            (StatusCode::OK, Json(response))
-                        }
-                        Err(e) => {
-                            tracing::error!("/ready check failed: Redis ping failed: {}", e);
-                            let response = json!({
-                                "status": "not ready",
-                                "error": "Redis ping failed",
-                                "detail": format!("{}", e)
-                            });
-                            (StatusCode::SERVICE_UNAVAILABLE, Json(response))
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("/ready check failed: Failed to get Redis connection: {}", e);
-                    let response = json!({
-                        "status": "not ready",
-                        "error": "Failed to connect to Redis",
-                        "detail": format!("{}", e)
-                    });
-                    (StatusCode::SERVICE_UNAVAILABLE, Json(response))
-                }
+                (StatusCode::OK, Json(response))
             }
-        }
+            Err(e) => {
+                tracing::error!("/ready check failed: Redis ping failed: {}", e);
+                let response = json!({
+                    "status": "not ready",
+                    "error": "Redis ping failed",
+                    "detail": format!("{}", e)
+                });
+                (StatusCode::SERVICE_UNAVAILABLE, Json(response))
+            }
+        },
         Err(e) => {
-            tracing::error!("/ready check failed: Failed to create Redis client: {}", e);
+            tracing::error!("/ready check failed: Failed to lock Redis ops: {}", e);
             let response = json!({
                 "status": "not ready",
-                "error": "Failed to create Redis client",
+                "error": "Failed to lock Redis ops",
                 "detail": format!("{}", e)
             });
             (StatusCode::SERVICE_UNAVAILABLE, Json(response))

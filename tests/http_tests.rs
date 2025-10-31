@@ -4,14 +4,18 @@ use axum::{
     Router,
 };
 use axum_test::TestServer;
-use compactor::{AppState, config::load_config, health_handler, index_handler, ready_handler};
+use compactor::{AppState, health_handler, index_handler, ready_handler};
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 
-fn get_test_redis_url() -> String {
-    load_config(Some("config.toml"))
-        .expect("Failed to load config")
-        .redis_url
-        .unwrap_or_else(|| "redis://localhost:6379".to_string())
+use mockall::mock;
+
+mock! {
+    pub RedisOpsImpl {}
+    impl compactor::http_handlers::RedisOps for RedisOpsImpl {
+        fn lpush(&mut self, channel: &str, data: &[u8]) -> Result<i32, redis::RedisError>;
+        fn ping(&mut self) -> Result<String, redis::RedisError>;
+    }
 }
 
 #[tokio::test]
@@ -35,11 +39,13 @@ async fn test_health_endpoint() {
 
 #[tokio::test]
 async fn test_ready_endpoint_redis_connected() {
-    // Mock Redis URL (Redis is actually running in this environment)
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_ping().returning(|| Ok("PONG".to_string()));
+
     let app = Router::new()
         .route("/ready", get(ready_handler))
         .with_state(AppState {
-            redis_url: get_test_redis_url(),
+            redis_ops: Arc::new(Mutex::new(mock_redis)),
         });
 
     let server = TestServer::new(app).unwrap();
@@ -57,11 +63,13 @@ async fn test_ready_endpoint_redis_connected() {
 
 #[tokio::test]
 async fn test_index_endpoint_success() {
-    // Create a test server with the index handler
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| Ok(1));
+
     let app = Router::new()
         .route("/index", post(index_handler))
         .with_state(AppState {
-            redis_url: get_test_redis_url(),
+            redis_ops: Arc::new(Mutex::new(mock_redis)),
         });
 
     let server = TestServer::new(app).unwrap();
@@ -88,11 +96,13 @@ async fn test_index_endpoint_success() {
 
 #[tokio::test]
 async fn test_index_endpoint_with_headers() {
-    // Create a test server with the index handler
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| Ok(1));
+
     let app = Router::new()
         .route("/index", post(index_handler))
         .with_state(AppState {
-            redis_url: get_test_redis_url(),
+            redis_ops: Arc::new(Mutex::new(mock_redis)),
         });
 
     let server = TestServer::new(app).unwrap();
@@ -124,11 +134,13 @@ async fn test_index_endpoint_with_headers() {
 
 #[tokio::test]
 async fn test_index_endpoint_empty_body() {
-    // Create a test server with the index handler
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| Ok(1));
+
     let app = Router::new()
         .route("/index", post(index_handler))
         .with_state(AppState {
-            redis_url: get_test_redis_url(),
+            redis_ops: Arc::new(Mutex::new(mock_redis)),
         });
 
     let server = TestServer::new(app).unwrap();
@@ -148,13 +160,15 @@ async fn test_index_endpoint_empty_body() {
 
 #[tokio::test]
 async fn test_endpoints_not_found() {
+    let mock_redis = MockRedisOpsImpl::new();
+
     // Create a test server with only the defined routes
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/index", post(index_handler))
         .with_state(AppState {
-            redis_url: get_test_redis_url(),
+            redis_ops: Arc::new(Mutex::new(mock_redis)),
         });
 
     let server = TestServer::new(app).unwrap();

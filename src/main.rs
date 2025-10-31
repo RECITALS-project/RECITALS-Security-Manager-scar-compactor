@@ -34,7 +34,8 @@ use crate::config::load_config;
 use crate::compactor::FileCompactor;
 use crate::memory_monitor::MemoryMonitor;
 use crate::bucket_info_store::run_bucket_info_store_task;
-use crate::http_handlers::{AppState, health_handler, index_handler, ready_handler, version_handler};
+use crate::http_handlers::{AppState, health_handler, index_handler, ready_handler, version_handler, RealRedisOps};
+use std::sync::Mutex;
 
 // Function to start the HTTP server
 async fn run_http_server(
@@ -42,7 +43,9 @@ async fn run_http_server(
     http_addr: SocketAddr,
     running: Arc<AtomicBool>,
 ) -> Result<()> {
-    let state = AppState { redis_url };
+    let client = redis::Client::open(redis_url.as_str())?;
+    let redis_ops = Arc::new(Mutex::new(RealRedisOps { client }));
+    let state = AppState { redis_ops };
     
     let app = Router::new()
         .route("/index", post(index_handler))
