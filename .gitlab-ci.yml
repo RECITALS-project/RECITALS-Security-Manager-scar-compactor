@@ -17,7 +17,7 @@ build:
   before_script:
     - echo "$CI_JOB_TOKEN" | docker login $CI_REGISTRY -u gitlab-ci-token --password-stdin
   script:
-    - set -xe  # Stop on error
+    - set -e  # Stop on error
     - VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
     - echo "Checking if base image $BASE_IMAGE exists..."
     - docker pull "$BASE_IMAGE" || true
