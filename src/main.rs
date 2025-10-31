@@ -27,7 +27,6 @@ use clap::{Arg, Command};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tower_http::trace::TraceLayer;
 use tracing::info;
 
 use crate::config::load_config;
@@ -52,8 +51,7 @@ async fn run_http_server(
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/version", get(version_handler))
-        .with_state(state)
-        .layer(TraceLayer::new_for_http());
+        .with_state(state);
     
     info!("HTTP server listening on {}", http_addr);
     
