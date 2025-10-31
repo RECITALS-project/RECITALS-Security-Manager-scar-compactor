@@ -12,21 +12,6 @@ variables:
   BASE_IMAGE: $REGISTRY_URL/pdm/compactor:base
   IMAGE_NAME: $REGISTRY_URL/pdm/compactor:$CI_COMMIT_BRANCH
 
-
-test:
-  stage: test
-  image: $BASE_IMAGE
-  needs: [build]
-  script:
-    - |
-      set -e
-      cd $CI_PROJECT_DIR
-      cargo test --all
-  tags:
-    - itrust6g-docker 
-  rules:
-    - if: '$CI_COMMIT_BRANCH'  
-
 build:
   stage: build
   image: docker:24.0.7  # Use a Docker-enabled image
@@ -58,6 +43,19 @@ build:
     - itrust6g-docker
   rules:
     - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main"'
+
+test:
+  stage: test
+  image: $BASE_IMAGE
+  script:
+    - |
+      set -e
+      cd $CI_PROJECT_DIR
+      cargo test --all
+  tags:
+    - itrust6g-docker 
+  rules:
+    - if: '$CI_COMMIT_BRANCH'  
 
 deploy:
   stage: deploy
