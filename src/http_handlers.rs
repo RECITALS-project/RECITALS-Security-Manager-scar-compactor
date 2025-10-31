@@ -52,18 +52,11 @@ pub async fn index_handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown");
 
-    // Extract selected headers for logging
-    let selected_headers: Vec<(&str, String)> = vec![
-        ("host", headers.get("host")),
-        ("x-request-id", headers.get("x-request-id")),
-        ("x-real-ip", headers.get("x-real-ip")),
-        ("x-forwarded-for", headers.get("x-forwarded-for")),
-        ("content-length", headers.get("content-length")),
-        ("x-original-forwarded-for", headers.get("x-original-forwarded-for")),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k, v.and_then(|h| h.to_str().ok()).unwrap_or("").to_string()))
-    .collect();
+    // Extract all headers for logging
+    let selected_headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
 
     let redis_channel = "input";
     let data_len = body.len();
@@ -72,13 +65,12 @@ pub async fn index_handler(
     match state.redis_ops.lock() {
         Ok(mut redis_ops) => match redis_ops.lpush(redis_channel, &body) {
             Ok(_) => {
-                debug!("Published data to Redis channel '{}'.", redis_channel);
             }
             Err(e) => {
                 tracing::error!("Failed to publish data to Redis: {}", e);
-                let duration = chrono::Utc::now() - start_time;
+                let duration = (chrono::Utc::now() - start_time).num_milliseconds();
                 let msg = format!(
-                    "Failed to queue data from {} in {:?}. Error: {}",
+                    "Failed to queue data from {} in {} ms. Error: {}",
                     source, duration, e
                 );
                 return (StatusCode::INTERNAL_SERVER_ERROR, msg);
@@ -93,13 +85,13 @@ pub async fn index_handler(
         }
     }
 
-    let duration = chrono::Utc::now() - start_time;
+    let duration = (chrono::Utc::now() - start_time).num_milliseconds();
     let headers_str: Vec<String> = selected_headers
         .iter()
         .map(|(k, v)| format!("{}: {}", k, v))
         .collect();
     let msg = format!(
-        "Indexed {} bytes from {} in {:?}. Headers: [{}]",
+        "Indexed {} bytes from {} in {} ms. Headers: [{}]",
         data_len,
         source,
         duration,
