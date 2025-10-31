@@ -13,21 +13,21 @@ variables:
 
 
 test:
-  stage: build_and_test
+  stage: test
   image: $BASE_IMAGE
+  needs: [build]
   script:
     - |
       set -e
       cd $CI_PROJECT_DIR
       cargo test --all
-      
   tags:
     - itrust6g-docker 
   rules:
     - if: '$CI_COMMIT_BRANCH'  
 
 build:
-  stage: build_and_test
+  stage: build
   image: docker:24.0.7  # Use a Docker-enabled image
   services: 
     - docker:dind
