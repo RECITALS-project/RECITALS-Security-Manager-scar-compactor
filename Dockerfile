@@ -1,5 +1,5 @@
 # Build stage
-FROM registry.pdmfc.com/pdm/compactor:base  AS builder
+FROM registry.pdmfc.com/pdm/compactor:base AS builder
 
 WORKDIR /usr/src/app
 COPY Cargo.toml Cargo.lock ./
