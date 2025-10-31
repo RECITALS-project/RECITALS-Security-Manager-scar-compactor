@@ -14,9 +14,6 @@ variables:
 
 build:
   stage: build
-  image: docker:24.0.7  # Use a Docker-enabled image
-  services: 
-    - docker:dind
   before_script:
     - echo "$CI_JOB_TOKEN" | docker login $CI_REGISTRY -u gitlab-ci-token --password-stdin
   script:
