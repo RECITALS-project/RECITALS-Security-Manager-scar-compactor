@@ -42,7 +42,7 @@ build:
   tags:
     - itrust6g-docker
   rules:
-    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "master"'
 
 test:
   stage: test
@@ -56,7 +56,7 @@ test:
   tags:
     - itrust6g-docker 
   rules:
-    - if: '$CI_COMMIT_BRANCH'  
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "master"'
 
 deploy:
   stage: deploy
@@ -73,7 +73,7 @@ deploy:
   tags:
     - k8s-it6g-gitlab-runner
   rules:
-    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_BRANCH == "master"'
     
 deploy_dev:
   stage: deploy
