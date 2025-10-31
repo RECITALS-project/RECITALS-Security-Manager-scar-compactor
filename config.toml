@@ -13,13 +13,13 @@ compaction_cron_pattern = "0/5 * * * *"
 short_compaction_interval = "10min"
 
 # Skip files larger than this threshold (they're already "compacted")
-compaction_threshold = "2GB"
+compaction_threshold = "1GB"
 
 # Maximum number of files to compact in a single operation
 compaction_file_limit = 200
 
 # Maximum uncompressed size per compaction partition
-max_bucket_size = "10GB"
+max_bucket_size = "2GB"
 
 # Logging level: DEBUG, INFO, WARN, ERROR
 log_level = "DEBUG"
