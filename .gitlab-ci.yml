@@ -24,18 +24,15 @@ build:
       set -e  # Stop on error
       VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
       echo Using version: $VERSION
-      BASE_IMAGE_NAME=$BASE_IMAGE
-      echo Using base image: $BASE_IMAGE_NAME
-      export VERSION BASE_IMAGE_NAME
-      echo "Checking if base image $BASE_IMAGE_NAME exists..."
-      docker pull "$BASE_IMAGE_NAME" || true
-      if ! docker manifest inspect "$BASE_IMAGE_NAME" > /dev/null 2>&1; then
+      echo "Checking if base image $BASE_IMAGE exists..."
+      docker pull "$BASE_IMAGE" || true
+      if ! docker manifest inspect "$BASE_IMAGE" > /dev/null 2>&1; then
         echo "❌ Image not found, building..."
-        docker build -t "$BASE_IMAGE_NAME" -f $CI_PROJECT_DIR/Dockerfile.base $CI_PROJECT_DIR
-        docker push "$BASE_IMAGE_NAME"
+        docker build -t "$BASE_IMAGE" -f $CI_PROJECT_DIR/Dockerfile.base $CI_PROJECT_DIR
+        docker push "$BASE_IMAGE"
       fi
     # Correct the Dockerfile to use the base image
-    - sed -i "s|FROM .*|FROM $BASE_IMAGE_NAME|" $CI_PROJECT_DIR/Dockerfile
+    - sed -i "s|FROM .*|FROM $BASE_IMAGE|" $CI_PROJECT_DIR/Dockerfile
     # Build the main image which uses pdm_scar:base as its FROM image
     - docker build -t "$IMAGE_NAME" -f $CI_PROJECT_DIR/Dockerfile $CI_PROJECT_DIR
     - docker push "$IMAGE_NAME"
