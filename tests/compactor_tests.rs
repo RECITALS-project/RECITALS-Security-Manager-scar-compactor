@@ -211,7 +211,7 @@ mod tests {
         
         // Create test directory and files
         let bucket_store = config.bucket_store.unwrap();
-        let index_dir = bucket_store.join("test_index");
+        let index_dir = bucket_store.join("test_index").join("buckets");
         fs::create_dir_all(&index_dir).unwrap();
         
         // Create some test files

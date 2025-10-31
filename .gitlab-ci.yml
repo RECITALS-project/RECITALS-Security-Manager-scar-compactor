@@ -37,8 +37,6 @@ build:
 
 test:
   stage: test
-  image: $BASE_IMAGE
-  needs: [build]
   script:
     - |
       set -e
