@@ -16,6 +16,7 @@ pub trait RedisOps: Send + Sync {
     fn ping(&mut self) -> Result<String, redis::RedisError>;
 }
 
+
 #[derive(Clone)]
 pub struct AppState {
     pub redis_ops: Arc<Mutex<dyn RedisOps>>,
@@ -203,8 +204,10 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
 // HTTP endpoint handler for /version
 pub async fn version_handler() -> impl IntoResponse {
     let version = env!("CARGO_PKG_VERSION");
+    let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
     let response = json!({
-        "version": version
+        "version": version,
+        "host_id": host_id
     });
     (StatusCode::OK, Json(response))
 }

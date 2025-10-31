@@ -33,6 +33,27 @@ spec:
             port:
               number: 8080
 ---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  namespace: it6g
+  name: compactor-dev.k8s.itrust6g.pdmfc.com
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"  # Increased to 100 megabytes
+spec:
+  rules:
+  - host: compactor-dev.k8s.itrust6g.pdmfc.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: compactor-service-dev
+            port:
+              number: 8080
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
