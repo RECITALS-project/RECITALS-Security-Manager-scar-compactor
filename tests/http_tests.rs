@@ -1,0 +1,169 @@
+use axum::{
+    http::StatusCode,
+    routing::{get, post},
+    Router,
+};
+use axum_test::TestServer;
+use compactor::{AppState, config::load_config, health_handler, index_handler, ready_handler};
+use serde_json::Value;
+
+fn get_test_redis_url() -> String {
+    load_config(Some("config.toml"))
+        .expect("Failed to load config")
+        .redis_url
+        .unwrap_or_else(|| "redis://localhost:6379".to_string())
+}
+
+#[tokio::test]
+async fn test_health_endpoint() {
+    // Create a test server with the health handler
+    let app = Router::new()
+        .route("/health", get(health_handler));
+
+    let server = TestServer::new(app).unwrap();
+
+    // Test the health endpoint
+    let response = server.get("/health").await;
+
+    assert_eq!(response.status_code(), StatusCode::OK);
+
+    let json_response: serde_json::Value = response.json();
+    assert_eq!(json_response["status"], "ok");
+    assert_eq!(json_response["description"], "Service is healthy");
+    assert!(json_response["memory_mb"].is_string());
+}
+
+#[tokio::test]
+async fn test_ready_endpoint_redis_connected() {
+    // Mock Redis URL (Redis is actually running in this environment)
+    let app = Router::new()
+        .route("/ready", get(ready_handler))
+        .with_state(AppState {
+            redis_url: get_test_redis_url(),
+        });
+
+    let server = TestServer::new(app).unwrap();
+
+    // Test the ready endpoint
+    let response = server.get("/ready").await;
+
+    // Should return 200 OK when Redis is available
+    assert_eq!(response.status_code(), StatusCode::OK);
+
+    let json_response: Value = response.json();
+    assert_eq!(json_response["status"], "ready");
+    assert_eq!(json_response["redis"], "connected");
+}
+
+#[tokio::test]
+async fn test_index_endpoint_success() {
+    // Create a test server with the index handler
+    let app = Router::new()
+        .route("/index", post(index_handler))
+        .with_state(AppState {
+            redis_url: get_test_redis_url(),
+        });
+
+    let server = TestServer::new(app).unwrap();
+
+    // Test data to send
+    let test_data = b"Hello, World!";
+
+    // Test the index endpoint
+    let response = server
+        .post("/index")
+        .bytes(axum::body::Bytes::from(test_data.to_vec()))
+        .add_header("x-real-ip", "192.168.1.100")
+        .add_header("x-request-id", "test-request-123")
+        .await;
+
+    // Should return 200 OK when Redis is available
+    assert_eq!(response.status_code(), StatusCode::OK);
+
+    let response_text = response.text();
+    assert!(response_text.contains("Indexed"));
+    assert!(response_text.contains("bytes from 192.168.1.100"));
+    assert!(response_text.contains("x-request-id: test-request-123"));
+}
+
+#[tokio::test]
+async fn test_index_endpoint_with_headers() {
+    // Create a test server with the index handler
+    let app = Router::new()
+        .route("/index", post(index_handler))
+        .with_state(AppState {
+            redis_url: get_test_redis_url(),
+        });
+
+    let server = TestServer::new(app).unwrap();
+
+    // Test data to send
+    let test_data = b"test data for indexing";
+
+    // Test with various headers
+    let response = server
+        .post("/index")
+        .bytes(axum::body::Bytes::from(test_data.to_vec()))
+        .add_header("x-real-ip", "10.0.0.1")
+        .add_header("x-forwarded-for", "192.168.1.1")
+        .add_header("x-request-id", "req-456")
+        .add_header("content-length", "22")
+        .add_header("host", "localhost:8080")
+        .await;
+
+    // Should return 200 OK when Redis is available
+    assert_eq!(response.status_code(), StatusCode::OK);
+
+    let response_text = response.text();
+    println!("Response: {}", response_text);
+    assert!(response_text.contains("Indexed"));
+    assert!(response_text.contains("bytes from 10.0.0.1"));
+    assert!(response_text.contains("host: localhost:8080"));
+    assert!(response_text.contains("x-request-id: req-456"));
+}
+
+#[tokio::test]
+async fn test_index_endpoint_empty_body() {
+    // Create a test server with the index handler
+    let app = Router::new()
+        .route("/index", post(index_handler))
+        .with_state(AppState {
+            redis_url: get_test_redis_url(),
+        });
+
+    let server = TestServer::new(app).unwrap();
+
+    // Test with empty body
+    let response = server
+        .post("/index")
+        .bytes(axum::body::Bytes::from(vec![]))
+        .await;
+
+    // Should return 200 OK when Redis is available (empty data is still valid)
+    assert_eq!(response.status_code(), StatusCode::OK);
+
+    let response_text = response.text();
+    assert!(response_text.contains("Indexed 0 bytes"));
+}
+
+#[tokio::test]
+async fn test_endpoints_not_found() {
+    // Create a test server with only the defined routes
+    let app = Router::new()
+        .route("/health", get(health_handler))
+        .route("/ready", get(ready_handler))
+        .route("/index", post(index_handler))
+        .with_state(AppState {
+            redis_url: get_test_redis_url(),
+        });
+
+    let server = TestServer::new(app).unwrap();
+
+    // Test non-existent endpoint
+    let response = server.get("/nonexistent").await;
+    assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+
+    // Test wrong method
+    let response = server.post("/health").await;
+    assert_eq!(response.status_code(), StatusCode::METHOD_NOT_ALLOWED);
+}

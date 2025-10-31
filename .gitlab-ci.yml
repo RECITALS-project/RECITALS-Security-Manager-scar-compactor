@@ -1,0 +1,93 @@
+# This is a GitLab CI/CD configuration file for the scar compactor
+# (aka Scar) project.
+stages:          
+  - build_and_test
+  - deploy
+
+variables:
+  REGISTRY_URL: registry.pdmfc.com
+  PUB_REGISTRY_URL: dregistry.pdmfc.com
+  QA_REGISTRY_URL: registry.qa.pdmfc.com
+  BASE_IMAGE: $REGISTRY_URL/pdm/compactor:base
+  IMAGE_NAME: $REGISTRY_URL/pdm/compactor:$CI_COMMIT_BRANCH
+
+
+test:
+  stage: build_and_test
+  image: $BASE_IMAGE
+  script:
+    - |
+      set -e
+      cd $CI_PROJECT_DIR
+      cargo test --all
+      
+  tags:
+    - itrust6g-docker 
+  rules:
+    - if: '$CI_COMMIT_BRANCH'  
+
+build:
+  stage: build_and_test
+  image: docker:24.0.7  # Use a Docker-enabled image
+  services: 
+    - docker:dind
+  before_script:
+    - echo "$CI_JOB_TOKEN" | docker login $CI_REGISTRY -u gitlab-ci-token --password-stdin
+  script:
+    - |
+      set -e  # Stop on error
+      VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+      echo Using version: $VERSION
+      BASE_IMAGE_NAME=$BASE_IMAGE
+      echo Using base image: $BASE_IMAGE_NAME
+      export VERSION BASE_IMAGE_NAME
+      echo "Checking if base image $BASE_IMAGE_NAME exists..."
+      docker pull "$BASE_IMAGE_NAME" || true
+      if ! docker manifest inspect "$BASE_IMAGE_NAME" > /dev/null 2>&1; then
+        echo "❌ Image not found, building..."
+        docker build -t "$BASE_IMAGE_NAME" -f $CI_PROJECT_DIR/Dockerfile.base $CI_PROJECT_DIR
+        docker push "$BASE_IMAGE_NAME"
+      fi
+    # Correct the Dockerfile to use the base image
+    - sed -i "s|FROM .*|FROM $BASE_IMAGE_NAME|" $CI_PROJECT_DIR/Dockerfile
+    # Build the main image which uses pdm_scar:base as its FROM image
+    - docker build -t "$IMAGE_NAME" -f $CI_PROJECT_DIR/Dockerfile $CI_PROJECT_DIR
+    - docker push "$IMAGE_NAME"
+  tags:
+    - itrust6g-docker
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "main"'
+
+deploy:
+  stage: deploy
+  image: $PUB_REGISTRY_URL/pdm/kubectl-with-bash:1.33.1
+  before_script:
+    - mkdir -p /tmp
+    - echo "$KUBECONFIG_DATA" | base64 -d > /tmp/kubeconfig
+    - chmod 600 /tmp/kubeconfig
+    - export KUBECONFIG=/tmp/kubeconfig
+  script:
+    - echo "Deploying to Kubernetes"
+    - kubectl apply -f k8s/compactor.yaml
+    - kubectl -n it6g rollout restart deployment/compactor
+  tags:
+    - k8s-it6g-gitlab-runner
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    
+deploy_dev:
+  stage: deploy
+  image: $PUB_REGISTRY_URL/pdm/kubectl-with-bash:1.33.1
+  before_script:
+    - mkdir -p /tmp
+    - echo "$KUBECONFIG_DATA" | base64 -d > /tmp/kubeconfig
+    - chmod 600 /tmp/kubeconfig
+    - export KUBECONFIG=/tmp/kubeconfig
+  script:
+    - echo "Deploying to Kubernetes"
+    - kubectl apply -f k8s/compactor-dev.yaml
+    - kubectl -n it6g rollout restart deployment/compactor-dev
+  tags:
+    - k8s-it6g-gitlab-runner
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'

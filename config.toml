@@ -1,0 +1,68 @@
+# Sample configuration for the Parquet File Compactor
+
+[collector]
+# Directory where Parquet files are stored
+bucket_store = "./data"
+
+# When will the total compaction work, as a cron pattern with 
+# [seconds, ]minutes, hours, days, months and dows, in UTC.
+# If seconds are not present, they will be added as zero (0)
+compaction_cron_pattern = "0/5 * * * *"
+
+# How often to check for new files to compact (5min, 10s, 1h, etc.)
+short_compaction_interval = "10min"
+
+# Skip files larger than this threshold (they're already "compacted")
+compaction_threshold = "10GB"
+
+# Maximum number of files to compact in a single operation
+compaction_file_limit = 200
+
+# Maximum uncompressed size per compaction partition
+max_bucket_size = "20GB"
+
+# Logging level: DEBUG, INFO, WARN, ERROR
+log_level = "DEBUG"
+
+# Date format for grouping files (chrono format string)
+# Examples:
+# "%Y%m%d" -> 20241201 (year-month-day)
+# "%Y-%m-%d" -> 2024-12-01 (year-month-day with dashes)
+# "%Y%m" -> 202412 (year-month only)
+# "%Y" -> 2024 (year only)
+# "%Y%m%d_%H" -> 20241201_12 (year-month-day-hour)
+date_format = "%Y%m%d"
+
+# Use only local file scanner, skip Redis connection
+#local_only = true
+
+# Timeout for compaction operations (in seconds)
+timeout_seconds = 600
+
+# Batch size for reading parquet files during merging
+read_batch_size = 1638400
+
+# Batch size for writing parquet files during merging
+write_batch_size = 1638400
+
+# Row group size for merged parquet files (default: 256MB)
+row_group_size = "256MB"
+
+# Legacy: batch_size is still supported for backward compatibility
+# If specified, it sets both read_batch_size and write_batch_size
+# The individual settings above will override batch_size if present
+
+# Redis URL for index tracking (optional, will fall back to filesystem)
+redis_url = "redis://localhost:6379"
+
+[compaction]
+# Set to true to disable compaction entirely
+disabled = false
+
+[metrics]
+# Set to true to disable metrics collection
+disabled = false
+
+[cleanup]
+# Set to true to disable cleanup operations
+disabled = false

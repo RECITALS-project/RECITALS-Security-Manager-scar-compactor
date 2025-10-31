@@ -1,0 +1,34 @@
+# Build stage
+FROM registry.pdmfc.com/pdm/compactor:base  AS builder
+
+WORKDIR /usr/src/app
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+
+# Build the application
+RUN cargo build --release --features jemalloc
+
+# Runtime stage
+FROM debian:bookworm-slim
+
+
+# Create app directory
+RUN mkdir -p /app
+
+# Copy the binary from builder stage
+COPY --from=builder /usr/src/app/target/release/compactor /app/compactor
+
+# Copy the configuration file
+COPY config.toml /app/config.toml
+
+# Set working directory
+WORKDIR /app
+
+# Default command
+CMD ["/app/compactor"]
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD  kill -0 1 || exit 1
+
+EXPOSE 8080
