@@ -1,6 +1,10 @@
 # Build stage
-FROM rust:1.88
+FROM rust:1.91
 
+# Install git
+RUN apt-get update && apt-get install -y git
+# Install jemalloc
+RUN apt-get install -y libjemalloc-dev
 WORKDIR /usr/src/app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
