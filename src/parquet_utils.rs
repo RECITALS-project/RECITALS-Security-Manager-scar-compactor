@@ -3,6 +3,7 @@ use arrow::array::{ArrayRef,RecordBatchReader};
 use arrow::datatypes::{Schema, Field, DataType};
 use arrow::record_batch::RecordBatch;
 use arrow::compute::concat_batches;
+use chrono::{DateTime, Utc};
 use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReader};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::properties::WriterProperties;
@@ -21,6 +22,8 @@ pub struct ParquetFileInfo {
     pub rows: usize,
     pub size: u64,
     pub raw_size: u64,
+    pub cpu_usage: f64,
+    pub last_event_reception_time: Option<DateTime<Utc>>,
 }
 
 pub fn get_parquet_file_info(file_path: &str) -> Result<ParquetFileInfo>  {
@@ -40,10 +43,12 @@ pub fn get_parquet_file_info(file_path: &str) -> Result<ParquetFileInfo>  {
     let metadata = reader.metadata();
     let num_records = metadata.file_metadata().num_rows() as usize;
     
-    // Get uncompressed size (in Bytes)
-    let uncompressed_size = if let Some(kv_metadata) = metadata.file_metadata().key_value_metadata() {
+    // Get uncompressed size (in Bytes) and other metadata
+    let (uncompressed_size, cpu_usage, last_event_reception_time) = if let Some(kv_metadata) = metadata.file_metadata().key_value_metadata() {
         let mut table_bytes_found = false;
         let mut size = 0u64;
+        let mut cpu = 0.0;
+        let mut last_event = None;
         
         for kv in kv_metadata {
             if kv.key == "table_bytes" {
@@ -51,11 +56,27 @@ pub fn get_parquet_file_info(file_path: &str) -> Result<ParquetFileInfo>  {
                 if let Some(value) = &kv.value {
                     if let Ok(parsed_size) = value.parse::<u64>() {
                         size = parsed_size;
-                        break;
                     } else {
                         info!("Invalid 'table_bytes' metadata found in {} - will estimate size", file_path);
-                        size = get_parquet_file_size(file_path)?;
-                        break;
+                        // We can't easily call get_parquet_file_size here because of the ? operator and return type mismatch if we were inside a closure, 
+                        // but we are in a loop. We'll handle the fallback after the loop if needed, or just do it here.
+                        // Since get_parquet_file_size returns Result, we can use it.
+                        if let Ok(s) = get_parquet_file_size(file_path) {
+                             size = s;
+                        }
+                    }
+                }
+            } else if kv.key == "cpu_usage" {
+                if let Some(value) = &kv.value {
+                    if let Ok(parsed_cpu) = value.parse::<f64>() {
+                        cpu = parsed_cpu;
+                    }
+                }
+            } else if kv.key == "last_event_reception_time" {
+                if let Some(value) = &kv.value {
+                    // Try parsing as RFC3339 first
+                    if let Ok(parsed_time) = DateTime::parse_from_rfc3339(value) {
+                        last_event = Some(parsed_time.with_timezone(&Utc));
                     }
                 }
             }
@@ -63,13 +84,12 @@ pub fn get_parquet_file_info(file_path: &str) -> Result<ParquetFileInfo>  {
         
         if !table_bytes_found {
             info!("No 'table_bytes' metadata found in {} - estimated size", file_path);
-            get_parquet_file_size(file_path)?
-        } else {
-            size
+            size = get_parquet_file_size(file_path)?;
         }
+        (size, cpu, last_event)
     } else {
         info!("No metadata found for Parquet file: {} - estimated size", file_path);
-        get_parquet_file_size(file_path)?
+        (get_parquet_file_size(file_path)?, 0.0, None)
     };
 
     Ok(ParquetFileInfo {
@@ -77,6 +97,8 @@ pub fn get_parquet_file_info(file_path: &str) -> Result<ParquetFileInfo>  {
         rows: num_records,
         size: file_size,
         raw_size: uncompressed_size,
+        cpu_usage,
+        last_event_reception_time,
     })
 }
 
@@ -162,7 +184,7 @@ pub fn get_parquet_file_size(file_path: &str) -> Result<u64> {
     Ok(estimated_bytes)
 }
 
-pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read_batch_size: usize, write_batch_size: usize, row_group_size: Option<usize>) -> Result<()> {
+pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read_batch_size: usize, write_batch_size: usize, row_group_size: Option<usize>, metadata_stats: &ParquetFileInfo) -> Result<()> {
     if input_files.is_empty() {
         return Err(anyhow::anyhow!("No input files provided"));
     }
@@ -203,17 +225,24 @@ pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read
         .truncate(true)
         .open(output_path)?;
 
-    // Calculate total uncompressed size from the files being merged to set as metadata table_bytes
-    let mut total_uncompressed_size = 0u64;
-    for input_file in input_files.iter() {
-        let file_size = get_parquet_file_size(input_file)?;
-        total_uncompressed_size += file_size;
+    // Create writer properties with the specified batch size and add initial metadata
+    let mut metadata = vec![
+        KeyValue {
+            key: "table_bytes".to_string(),
+            value: Some(metadata_stats.raw_size.to_string()),
+        },
+        KeyValue {
+            key: "cpu_usage".to_string(),
+            value: Some(metadata_stats.cpu_usage.to_string()),
+        },
+    ];
+
+    if let Some(t) = metadata_stats.last_event_reception_time {
+        metadata.push(KeyValue {
+            key: "last_event_reception_time".to_string(),
+            value: Some(t.to_rfc3339()),
+        });
     }
-     // Create writer properties with the specified batch size and add initial metadata
-    let metadata = vec![KeyValue {
-        key: "table_bytes".to_string(),
-        value: Some(total_uncompressed_size.to_string()),
-    }];
     
     let target_row_group_size = 256 * 1024 * 1024; // 256 MB
 

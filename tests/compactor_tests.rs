@@ -1,10 +1,10 @@
-use compactor::{FileCompactor, CompactorConfig};
 use compactor::compactor::human_bytes;
-use std::sync::Arc;
+use compactor::{CompactorConfig, FileCompactor};
+use std::fs;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
-use std::fs;
 
 #[cfg(test)]
 mod tests {
@@ -32,7 +32,7 @@ mod tests {
             write_batch_size: 1024,
             store_interval: Duration::from_secs(50),
             timeout_seconds: 60,
-            row_group_size: 256 * 1024 * 1024
+            row_group_size: 256 * 1024 * 1024,
         }
     }
 
@@ -40,10 +40,10 @@ mod tests {
     fn test_file_compactor_new() {
         let config = create_test_config();
         let running = Arc::new(AtomicBool::new(true));
-        
+
         let compactor = FileCompactor::new(config.clone(), running.clone());
         assert!(compactor.is_ok());
-        
+
         let compactor = compactor.unwrap();
         assert_eq!(compactor.config.local_only, true);
         assert!(compactor.redis_client.is_none());
@@ -54,9 +54,9 @@ mod tests {
         let mut config = create_test_config();
         config.local_only = false;
         config.redis_url = Some("redis://localhost:6379".to_string());
-        
+
         let running = Arc::new(AtomicBool::new(true));
-        
+
         // This should handle Redis connection failure gracefully
         let compactor = FileCompactor::new(config, running);
         assert!(compactor.is_ok());
@@ -67,15 +67,15 @@ mod tests {
         let config = create_test_config();
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config.clone(), running).unwrap();
-        
+
         // Create test directory structure
         let bucket_store = config.bucket_store.unwrap();
         let index_dir = bucket_store.join("test_index");
         fs::create_dir_all(&index_dir).unwrap();
-        
+
         let test_file = index_dir.join("20241201120000-20241201130000_bucket_001.parquet");
         let file_path = test_file.to_string_lossy();
-        
+
         let index = compactor.extract_index_from_path(&file_path);
         assert_eq!(index, Some("test_index".to_string()));
     }
@@ -85,17 +85,17 @@ mod tests {
         let config = create_test_config();
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config, running).unwrap();
-        
+
         let index = compactor.extract_index_from_path("/some/random/path/file.parquet");
         assert_eq!(index, None);
     }
 
     #[test]
     fn test_get_times_from_bucket_id() {
-        let (start_time, end_time) = FileCompactor::get_times_from_bucket_id(
-            "20241201120000-20241201130000_packed"
-        ).unwrap();
-        
+        let (start_time, end_time) =
+            FileCompactor::get_times_from_bucket_id("20241201120000-20241201130000_packed")
+                .unwrap();
+
         assert_eq!(start_time, "2024-12-01T12:00:00+00:00");
         assert_eq!(end_time, "2024-12-01T13:00:00+00:00");
     }
@@ -104,10 +104,10 @@ mod tests {
     fn test_get_times_from_bucket_id_invalid() {
         let result = FileCompactor::get_times_from_bucket_id("invalid_bucket_id");
         assert!(result.is_err());
-        
+
         let result = FileCompactor::get_times_from_bucket_id("20241201120000");
         assert!(result.is_err());
-        
+
         let result = FileCompactor::get_times_from_bucket_id("20241201120000-invalid");
         assert!(result.is_err());
     }
@@ -117,15 +117,15 @@ mod tests {
         let config = create_test_config();
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config, running).unwrap();
-        
+
         let files = vec![
             "20241201120000-20241201130000_bucket_001.parquet".to_string(),
             "20241201140000-20241201150000_bucket_002.parquet".to_string(),
             "20241202120000-20241202130000_bucket_003.parquet".to_string(),
         ];
-        
+
         let grouped = compactor.group_files_by_date(&files).unwrap();
-        
+
         assert_eq!(grouped.len(), 2); // Two different dates
         assert!(grouped.contains_key("20241201"));
         assert!(grouped.contains_key("20241202"));
@@ -138,15 +138,15 @@ mod tests {
         let config = create_test_config();
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config, running).unwrap();
-        
+
         let files = vec![
             "20241201120000-20241201130000_bucket_001.parquet".to_string(),
             "invalid_filename.parquet".to_string(),
             "20241202120000-20241202130000_bucket_003.parquet".to_string(),
         ];
-        
+
         let grouped = compactor.group_files_by_date(&files).unwrap();
-        
+
         // Should only include files with valid timestamps
         assert_eq!(grouped.len(), 2);
         assert!(grouped.contains_key("20241201"));
@@ -168,10 +168,10 @@ mod tests {
         let config = create_test_config();
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config, running).unwrap();
-        
+
         let files: Vec<String> = vec![];
         let partitions = compactor.partition_files(&files).await.unwrap();
-        
+
         assert!(partitions.is_empty());
     }
 
@@ -180,10 +180,10 @@ mod tests {
         let config = create_test_config();
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config, running).unwrap();
-        
+
         let files: Vec<String> = vec![];
         let filtered = compactor.filter_mergeable_files(files);
-        
+
         assert!(filtered.is_empty());
     }
 
@@ -192,12 +192,12 @@ mod tests {
         let config = create_test_config();
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config.clone(), running).unwrap();
-        
+
         // Create some test index directories
         let bucket_store = config.bucket_store.unwrap();
         fs::create_dir_all(bucket_store.join("index1")).unwrap();
         fs::create_dir_all(bucket_store.join("index2")).unwrap();
-        
+
         let indexes = compactor.get_indexes(false).unwrap();
         assert!(indexes.contains(&"index1".to_string()));
         assert!(indexes.contains(&"index2".to_string()));
@@ -208,21 +208,65 @@ mod tests {
         let config = create_test_config();
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config.clone(), running).unwrap();
-        
+
         // Create test directory and files
         let bucket_store = config.bucket_store.unwrap();
         let index_dir = bucket_store.join("test_index").join("buckets");
         fs::create_dir_all(&index_dir).unwrap();
-        
+
         // Create some test files
         let test_file1 = index_dir.join("20241201120000-20241201130000_bucket_001.parquet");
         let test_file2 = index_dir.join("20241201140000-20241201150000_bucket_002.parquet");
         fs::write(&test_file1, b"test content").unwrap();
         fs::write(&test_file2, b"test content").unwrap();
-        
+
         let files = compactor.get_bucket_files("test_index", false).unwrap();
         assert_eq!(files.len(), 2);
         assert!(files.iter().any(|f| f.contains("bucket_001.parquet")));
         assert!(files.iter().any(|f| f.contains("bucket_002.parquet")));
+    }
+
+    #[test]
+    fn test_extract_index_from_path_with_dot_prefix() {
+        let mut config = create_test_config();
+        config.bucket_store = Some(std::path::PathBuf::from("./data"));
+        let running = Arc::new(AtomicBool::new(true));
+        let compactor = FileCompactor::new(config, running).unwrap();
+
+        let file_path = "data/_audit/buckets/20251216142426-20251216145426_0.parquet";
+        let index = compactor.extract_index_from_path(file_path);
+
+        assert_eq!(index, Some("_audit".to_string()));
+    }
+
+    #[test]
+    fn test_extract_index_from_path_absolute_path() {
+        let mut config = create_test_config();
+        config.bucket_store = Some(std::path::PathBuf::from("./data"));
+        let running = Arc::new(AtomicBool::new(true));
+        let compactor = FileCompactor::new(config, running).unwrap();
+
+        // Simulate absolute path that matches current dir structure
+        let current_dir = std::env::current_dir().unwrap();
+        let absolute_path =
+            current_dir.join("data/_audit/buckets/20251216142426-20251216145426_0.parquet");
+        let file_path = absolute_path.to_str().unwrap();
+
+        let index = compactor.extract_index_from_path(file_path);
+
+        assert_eq!(index, Some("_audit".to_string()));
+    }
+
+    #[test]
+    fn test_extract_index_from_path_relative_dot_prefix() {
+        let mut config = create_test_config();
+        config.bucket_store = Some(std::path::PathBuf::from("./data"));
+        let running = Arc::new(AtomicBool::new(true));
+        let compactor = FileCompactor::new(config, running).unwrap();
+
+        let file_path = "./data/_audit/buckets/20251216142426-20251216145426_0.parquet";
+        let index = compactor.extract_index_from_path(file_path);
+
+        assert_eq!(index, Some("_audit".to_string()));
     }
 }

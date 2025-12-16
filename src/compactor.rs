@@ -576,6 +576,7 @@ impl FileCompactor {
             self.config.read_batch_size,
             self.config.write_batch_size,
             Some(self.config.row_group_size),
+            &total_stats,
         )
         .await
         {
@@ -637,6 +638,8 @@ impl FileCompactor {
                 uncompressed_file_size: compacted_stats.raw_size,
                 record_count: compacted_stats.rows,
                 file_location: compacted_filename.clone(),
+                cpu_usage: total_stats.cpu_usage,
+                last_event_reception_time: total_stats.last_event_reception_time,
             };
 
             self.add_bucket_info(bucket_info)?;
@@ -666,6 +669,8 @@ impl FileCompactor {
         let mut total_rows = 0;
         let mut total_size = 0;
         let mut total_raw_size = 0;
+        let mut total_cpu_usage = 0.0;
+        let mut max_last_event_reception_time: Option<DateTime<Utc>> = None;
 
         for file in files {
             if !self.running.load(Ordering::Relaxed) {
@@ -677,6 +682,19 @@ impl FileCompactor {
                     total_rows += stats.rows;
                     total_size += stats.size;
                     total_raw_size += stats.raw_size;
+                    total_cpu_usage += stats.cpu_usage;
+                    if let Some(t) = stats.last_event_reception_time {
+                        match max_last_event_reception_time {
+                            Some(current_max) => {
+                                if t > current_max {
+                                    max_last_event_reception_time = Some(t);
+                                }
+                            }
+                            None => {
+                                max_last_event_reception_time = Some(t);
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     warn!("Error processing {}: {}", file, e);
@@ -689,6 +707,8 @@ impl FileCompactor {
             rows: total_rows,
             size: total_size,
             raw_size: total_raw_size,
+            cpu_usage: total_cpu_usage,
+            last_event_reception_time: max_last_event_reception_time,
         })
     }
 
@@ -697,9 +717,32 @@ impl FileCompactor {
             let path = Path::new(file_path);
             let bucket_path = bucket_store.as_path();
 
+            // Strategy 1: Direct strip
             if let Ok(relative_path) = path.strip_prefix(bucket_path) {
                 if let Some(first_component) = relative_path.components().next() {
                     return Some(first_component.as_os_str().to_string_lossy().to_string());
+                }
+            }
+
+            // Strategy 2: Handle "./" prefix in bucket_store
+            if bucket_path.starts_with(".") {
+                if let Ok(stripped_bucket_path) = bucket_path.strip_prefix(".") {
+                    // Try stripping the stripped bucket path (e.g. "data" from "data/_audit/...")
+                    if let Ok(relative_path) = path.strip_prefix(stripped_bucket_path) {
+                        if let Some(first_component) = relative_path.components().next() {
+                            return Some(first_component.as_os_str().to_string_lossy().to_string());
+                        }
+                    }
+                    
+                    // Strategy 3: Handle absolute file path with relative bucket_store
+                    if let Ok(cwd) = std::env::current_dir() {
+                        let abs_bucket_path = cwd.join(stripped_bucket_path);
+                        if let Ok(relative_path) = path.strip_prefix(&abs_bucket_path) {
+                             if let Some(first_component) = relative_path.components().next() {
+                                return Some(first_component.as_os_str().to_string_lossy().to_string());
+                            }
+                        }
+                    }
                 }
             }
         }
