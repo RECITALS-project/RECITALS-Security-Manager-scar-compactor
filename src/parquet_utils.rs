@@ -12,6 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
+use std::collections::HashMap;
 // Casting support for aligning arrays to target schema types
 use arrow_cast::cast::cast as arrow_cast;
 
@@ -182,6 +183,23 @@ pub fn get_parquet_file_size(file_path: &str) -> Result<u64> {
     }
     
     Ok(estimated_bytes)
+}
+
+/// Read Parquet file schema and return a simple map of column name -> physical type string
+pub fn read_parquet_schema_map(file_path: &str) -> Result<HashMap<String, String>> {
+    // Use the Arrow schema (logical types) like PyArrow's `pf.schema_arrow`
+    let file = File::open(file_path)?;
+    let arrow_reader = ParquetRecordBatchReader::try_new(file, 1)?;
+    let schema = arrow_reader.schema();
+
+    let mut map = HashMap::new();
+    for field in schema.fields() {
+        let name = field.name().to_string();
+        // Prefer a human-friendly string representation of the Arrow DataType
+        let typ = field.data_type().to_string();
+        map.insert(name, typ);
+    }
+    Ok(map)
 }
 
 pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read_batch_size: usize, write_batch_size: usize, row_group_size: Option<usize>, metadata_stats: &ParquetFileInfo) -> Result<()> {

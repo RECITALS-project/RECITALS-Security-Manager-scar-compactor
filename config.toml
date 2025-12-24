@@ -55,6 +55,9 @@ row_group_size = "128MB"
 # Redis URL for index tracking (optional, will fall back to filesystem)
 redis_url = "redis://localhost:6379"
 
+# TTL of the schema records for each bucket in redis
+bucket_schema_cache_ttl = 0
+
 [compaction]
 # Set to true to disable compaction entirely
 disabled = false

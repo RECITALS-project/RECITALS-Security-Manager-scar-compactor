@@ -642,6 +642,20 @@ impl FileCompactor {
                 last_event_reception_time: total_stats.last_event_reception_time,
             };
 
+            // Cache the schema of the newly compacted bucket in Redis (if available)
+            if let Some(client) = &self.redis_client {
+                match crate::parquet_utils::read_parquet_schema_map(&compacted_filename) {
+                    Ok(schema_map) => {
+                        if let Err(e) = client.cache_bucket_schema(&bucket_info.index, &bucket_info.bucket_id, &schema_map) {
+                            warn!("Failed to cache bucket schema for {}:{} - {}", &bucket_info.index, &bucket_info.bucket_id, e);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Failed to read schema for {}: {}", compacted_filename, e);
+                    }
+                }
+            }
+
             self.add_bucket_info(bucket_info)?;
 
             // Mark old files for removal and remove from Redis
@@ -653,6 +667,12 @@ impl FileCompactor {
                 }
 
                 if let Ok(bucket_id) = bucket_id_from_filename(file) {
+                    // Ensure schema is removed via dedicated API when using Redis
+                    if let Some(client) = &self.redis_client {
+                        if let Err(e) = client.delete_bucket_schema(&index, &bucket_id) {
+                            warn!("Failed to delete bucket schema for {}:{} - {}", &index, &bucket_id, e);
+                        }
+                    }
                     self.remove_bucket_file(&index, &bucket_id)?;
                 }
             }
