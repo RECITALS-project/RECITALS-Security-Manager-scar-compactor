@@ -33,6 +33,7 @@ mod tests {
             store_interval: Duration::from_secs(50),
             timeout_seconds: 60,
             row_group_size: 256 * 1024 * 1024,
+            bucket_schema_cache_ttl: 3600
         }
     }
 
