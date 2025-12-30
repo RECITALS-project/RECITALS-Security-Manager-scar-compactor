@@ -81,3 +81,20 @@ deploy_dev:
     - k8s-it6g-gitlab-runner
   rules:
     - if: '$CI_COMMIT_BRANCH == "dev"'
+
+deploy_master:
+  stage: deploy
+  image: $PUB_REGISTRY_URL/pdm/kubectl-with-bash:1.33.1
+  before_script:
+    - mkdir -p /tmp
+    - echo "$KUBECONFIG_DATA" | base64 -d > /tmp/kubeconfig
+    - chmod 600 /tmp/kubeconfig
+    - export KUBECONFIG=/tmp/kubeconfig
+  script:
+    - echo "Deploying to Kubernetes"
+    - kubectl apply -f k8s/compactor.yaml
+    - kubectl -n it6g rollout restart daemonset/compactor
+  tags:
+    - k8s-it6g-gitlab-runner
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'

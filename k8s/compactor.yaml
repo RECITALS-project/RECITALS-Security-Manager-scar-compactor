@@ -1,0 +1,103 @@
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: it6g
+  name: compactor-service
+spec:
+  selector:
+    app: compactor
+  ports:
+    - protocol: TCP
+      port: 8080
+      targetPort: 8080
+  type: LoadBalancer
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  namespace: it6g
+  name: compactor.k8s.itrust6g.pdmfc.com
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"  # Increased to 100 megabytes
+spec:
+  rules:
+  - host: compactor.k8s.itrust6g.pdmfc.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: compactor-service
+            port:
+              number: 8080
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  namespace: it6g
+  name: compactor
+  labels:
+    app: compactor
+spec:
+  selector:
+    matchLabels:
+      app: compactor
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: compactor
+    spec:
+      containers:
+        - name: compactor
+          image: registry.pdmfc.com/pdm/compactor:master
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              memory: "8Gi"
+            requests:
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+              scheme: HTTP  # Explicitly define HTTP scheme
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+              scheme: HTTP
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          volumeMounts:
+            - name: data-volume
+              mountPath: /app/data  # Mount path inside container
+          env:
+            - name: HOST_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: REDIS_HOST
+              value: "redis-service"
+            - name: REDIS_PORT
+              value: "6379"
+      imagePullSecrets:
+        - name: gitlab-registry-auth-pdm
+      volumes:
+        - name: data-volume
+          hostPath:
+            path: /data  # Path on host machine
+            type: DirectoryOrCreate
