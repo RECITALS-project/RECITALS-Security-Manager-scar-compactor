@@ -14,6 +14,11 @@ variables:
 
 build:
   stage: build
+  image: docker:29-cli
+  services:
+    - name: docker:29-dind
+      alias: docker
+      command: ["--tls=false"]
   before_script:
     - echo "$CI_JOB_TOKEN" | docker login $CI_REGISTRY -u gitlab-ci-token --password-stdin
   script:
