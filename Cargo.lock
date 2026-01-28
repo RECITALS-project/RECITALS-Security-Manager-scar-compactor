@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "compactor"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "arrow",
