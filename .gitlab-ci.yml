@@ -75,15 +75,17 @@ deploy_dev:
     - export KUBECONFIG=/tmp/kubeconfig
   script:
     - echo "Deploying to Kubernetes"
-    - kubectl -n it6g delete daemonset compactor-dev --ignore-not-found
-    - kubectl -n it6g delete service compactor-service-dev --ignore-not-found
-    - kubectl -n it6g delete ingress compactor-dev.k8s.itrust6g.pdmfc.com --ignore-not-found
-    - kubectl -n it6g get secret gitlab-registry-auth-pdm -o yaml \
-      | sed 's/name: gitlab-registry-auth-pdm/name: scar-compactor-registry-auth/' \
-      | kubectl apply -f -
-    - kubectl apply -f k8s/scar-compactor-dev.yaml
-    - kubectl -n it6g delete secret gitlab-registry-auth-pdm --ignore-not-found
-    - kubectl -n it6g rollout restart daemonset/scar-compactor-dev
+    - set -e  # Stop on error
+    - |
+      kubectl -n it6g delete daemonset compactor-dev --ignore-not-found
+      kubectl -n it6g delete service compactor-service-dev --ignore-not-found
+      kubectl -n it6g delete ingress compactor-dev.k8s.itrust6g.pdmfc.com --ignore-not-found
+      kubectl -n it6g get secret gitlab-registry-auth-pdm -o yaml \
+        | sed 's/name: gitlab-registry-auth-pdm/name: scar-compactor-registry-auth/' \
+        | kubectl apply -f -
+      kubectl apply -f k8s/scar-compactor-dev.yaml
+      kubectl -n it6g delete secret gitlab-registry-auth-pdm --ignore-not-found
+      kubectl -n it6g rollout restart daemonset/scar-compactor-dev
   tags:
     - k8s-it6g-gitlab-runner
   rules:
