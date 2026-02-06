@@ -64,17 +64,6 @@ deploy:
   script:
     - echo "Deploying to Kubernetes"
     - kubectl apply -f k8s/scar-compactor.yaml
-    # Remove old compactor components if they exist
-    - |
-      if kubectl -n it6g get daemonset compactor &>/dev/null; then
-        kubectl -n it6g delete daemonset compactor;
-      fi
-      if kubectl -n it6g get service compactor-service &>/dev/null; then
-        kubectl -n it6g delete service compactor-service;
-      fi
-      if kubectl -n it6g get ingress compactor.k8s.itrust6g.pdmfc.com &>/dev/null; then
-        kubectl -n it6g delete ingress compactor.k8s.itrust6g.pdmfc.com;
-      fi
     - kubectl -n it6g rollout restart daemonset/scar-compactor
   tags:
     - k8s-it6g-gitlab-runner
@@ -90,9 +79,9 @@ deploy_dev:
     - chmod 600 /tmp/kubeconfig
     - export KUBECONFIG=/tmp/kubeconfig
   script:
-    - echo "Deploying to Kubernetes"
-    - set -e  # Stop on error
     - |
+      set -e  # Stop on error
+      echo "Deploying to Kubernetes"
       kubectl apply -f k8s/scar-compactor-dev.yaml
       kubectl -n it6g rollout restart daemonset/scar-compactor-dev
   tags:
@@ -109,20 +98,11 @@ deploy_master:
     - chmod 600 /tmp/kubeconfig
     - export KUBECONFIG=/tmp/kubeconfig
   script:
-    - echo "Deploying to Kubernetes"
-    - kubectl apply -f k8s/scar-compactor.yaml
-    # Remove old compactor components if they exist
     - |
-      if kubectl -n it6g get daemonset compactor &>/dev/null; then
-        kubectl -n it6g delete daemonset compactor;
-      fi
-      if kubectl -n it6g get service compactor-service &>/dev/null; then
-        kubectl -n it6g delete service compactor-service;
-      fi
-      if kubectl -n it6g get ingress compactor.k8s.itrust6g.pdmfc.com &>/dev/null; then
-        kubectl -n it6g delete ingress compactor.k8s.itrust6g.pdmfc.com;
-      fi
-    - kubectl -n it6g rollout restart daemonset/scar-compactor
+      set -e  # Stop on error
+      echo "Deploying to Kubernetes"
+      kubectl apply -f k8s/scar-compactor.yaml
+      kubectl -n it6g rollout restart daemonset/scar-compactor
   tags:
     - k8s-it6g-gitlab-runner
   rules:
