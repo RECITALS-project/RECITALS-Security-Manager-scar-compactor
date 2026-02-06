@@ -49,6 +49,34 @@ impl RedisClient {
         format!("index_metadata:{}:{}", self.host_id, index)
     }
 
+    pub fn build_schema_key(&self, index: &str, bucket_id: &str) -> String {
+        format!("schema:{}:{}:{}", self.host_id, index, bucket_id)
+    }
+
+    pub fn cache_bucket_schema(&self, index: &str, bucket_id: &str, schema: &std::collections::HashMap<String, String>) -> Result<()> {
+        let mut conn = self.get_connection()?;
+        let key = self.build_schema_key(index, bucket_id);
+        let items: Vec<(String, String)> = schema.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        // Store the schema hash WITHOUT expiry (infinite TTL)
+        let _: () = conn.hset_multiple(&key, &items)?;
+        Ok(())
+    }
+
+/* Avoid warning on unused function ...
+    pub fn get_bucket_schema(&self, index: &str, bucket_id: &str) -> Result<std::collections::HashMap<String, String>> {
+        let mut conn = self.get_connection()?;
+        let key = self.build_schema_key(index, bucket_id);
+        let schema_map: std::collections::HashMap<String, String> = conn.hgetall(&key)?;
+        Ok(schema_map)
+    }
+ */
+    pub fn delete_bucket_schema(&self, index: &str, bucket_id: &str) -> Result<()> {
+        let mut conn = self.get_connection()?;
+        let key = self.build_schema_key(index, bucket_id);
+        let _: i32 = conn.del(&key)?;
+        Ok(())
+    }
+
     pub fn get_new_indexes(&self) -> Result<Vec<String>> {
         let mut conn = self.get_connection()?;
         let key = self.build_index_new_key();
@@ -168,6 +196,10 @@ impl RedisClient {
         if deleted_count == 0 { 
             warn!("Failed to delete bucket file for index: {}, bucket_id: {}", index, bucket_id);
         }
+
+        // 3) Remove cached schema for this bucket if present
+        let schema_key = self.build_schema_key(index, bucket_id);
+        let _ : i32 = conn.del(&schema_key)?;
 
         // Update metadata in index_metadata
         let index_meta_key = self.build_index_meta_key(index);

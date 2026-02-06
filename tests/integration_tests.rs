@@ -28,7 +28,8 @@ async fn test_compactor_integration() {
         write_batch_size: 1024,
         store_interval: Duration::from_secs(50),
         timeout_seconds: 60,
-        row_group_size: 256 * 1024 * 1024
+        row_group_size: 256 * 1024 * 1024,
+        bucket_schema_cache_ttl: 3600,
     };
     
     let running = Arc::new(AtomicBool::new(true));

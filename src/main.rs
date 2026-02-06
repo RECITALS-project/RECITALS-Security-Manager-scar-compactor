@@ -27,35 +27,71 @@ use clap::{Arg, Command};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tower_http::trace::TraceLayer;
 use tracing::info;
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 
 use crate::config::load_config;
 use crate::compactor::FileCompactor;
 use crate::memory_monitor::MemoryMonitor;
 use crate::bucket_info_store::run_bucket_info_store_task;
-use crate::http_handlers::{AppState, health_handler, index_handler, ready_handler, version_handler, RealRedisOps};
+use crate::http_handlers::{
+    AppState, health_handler, index_handler, ready_handler, version_handler, 
+    memory_handler, compact_handler, RealRedisOps,
+    HealthResponse, ReadyResponse, VersionResponse, CompactResponse,
+};
 use std::sync::Mutex;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        http_handlers::health_handler,
+        http_handlers::ready_handler,
+        http_handlers::version_handler,
+        http_handlers::memory_handler,
+        http_handlers::compact_handler,
+        http_handlers::index_handler,
+    ),
+    components(
+        schemas(HealthResponse, ReadyResponse, VersionResponse, CompactResponse)
+    ),
+    tags(
+        (name = "health", description = "Health and readiness endpoints"),
+        (name = "info", description = "Service information endpoints"),
+        (name = "operations", description = "Compaction operations"),
+        (name = "data", description = "Data ingestion endpoints")
+    ),
+    info(
+        title = "Compactor API",
+        version = "0.1.4",
+        description = "Parquet file compactor service API",
+    )
+)]
+struct ApiDoc;
 
 // Function to start the HTTP server
 async fn run_http_server(
     redis_url: String,
     http_addr: SocketAddr,
     running: Arc<AtomicBool>,
+    compactor: Option<Arc<FileCompactor>>,
 ) -> Result<()> {
     let client = redis::Client::open(redis_url.as_str())?;
     let redis_ops = Arc::new(Mutex::new(RealRedisOps { client }));
-    let state = AppState { redis_ops };
+    let state = AppState { redis_ops, compactor: compactor.clone() };
     
     let app = Router::new()
+        .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .route("/index", post(index_handler))
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/version", get(version_handler))
-        .with_state(state)
-        .layer(TraceLayer::new_for_http());
+        .route("/memory", get(memory_handler))
+        .route("/compact", post(compact_handler)) 
+        .with_state(state);
     
     info!("HTTP server listening on {}", http_addr);
+    info!("Swagger UI available at http://{}/docs", http_addr);
     
     let listener = tokio::net::TcpListener::bind(http_addr).await?;
     
@@ -234,7 +270,7 @@ async fn main() -> Result<()> {
                     let redis_url_clone = redis_url.clone();
                     let running_clone = running.clone();
                     Some(tokio::spawn(async move {
-                        if let Err(e) = run_http_server(redis_url_clone, http_addr, running_clone).await {
+                        if let Err(e) = run_http_server(redis_url_clone, http_addr, running_clone, Some(compactor.clone())).await {
                             tracing::error!("HTTP server task failed: {}", e);
                         }
                     }))

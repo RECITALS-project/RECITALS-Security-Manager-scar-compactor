@@ -237,6 +237,8 @@ impl BucketInfoStore {
             let updated_bucket_info = BucketInfo {
                 uncompressed_file_size: pq_info.raw_size,
                 record_count: pq_info.rows,
+                cpu_usage: pq_info.cpu_usage,
+                last_event_reception_time: pq_info.last_event_reception_time,
                 ..bucket_info
             };
 
@@ -295,6 +297,8 @@ impl BucketInfoStore {
             uncompressed_file_size: 0, // Will be filled from parquet metadata
             record_count: 0, // Will be filled from parquet metadata
             file_location: filepath.to_string_lossy().to_string(),
+            cpu_usage: 0.0,
+            last_event_reception_time: None,
         }))
     }
 

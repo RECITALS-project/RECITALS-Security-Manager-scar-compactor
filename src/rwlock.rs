@@ -5,43 +5,65 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const HASH_TAG: &str = "{rw}"; // co-locate keys
-
-fn now_epoch() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+lazy_static::lazy_static! {
+    static ref HOST_ID: &'static str = {
+        let val = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
+        Box::leak(val.into_boxed_str())
+    };
 }
 
-struct RWKeys { wintent: String, wlock: String, readers: String }
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+struct RWKeys {
+    wintent: String,
+    wlock: String,
+    readers: String,
+}
 
 fn keys_for(index: &str) -> RWKeys {
-    let p = format!("idx:{HASH_TAG}:{index}");
+    let p = format!("idx:{HASH_TAG}:{}:{}", *HOST_ID, index);
     RWKeys {
         wintent: format!("{p}:wintent"),
-        wlock:   format!("{p}:wlock"),
+        wlock: format!("{p}:wlock"),
         readers: format!("{p}:readers"),
     }
 }
 
-fn set_nx_px(conn: &mut Connection, key: &str, val: &str, px_ms: usize) -> redis::RedisResult<bool> {
+fn set_nx_px(
+    conn: &mut Connection,
+    key: &str,
+    val: &str,
+    px_ms: usize,
+) -> redis::RedisResult<bool> {
     let res: Option<String> = redis::cmd("SET")
-        .arg(key).arg(val).arg("NX").arg("PX").arg(px_ms)
+        .arg(key)
+        .arg(val)
+        .arg("NX")
+        .arg("PX")
+        .arg(px_ms)
         .query(conn)?;
     Ok(res.is_some())
 }
 
 pub enum LockOutcome {
     Acquired { token: String },
-    Skipped,   // another writer already intent/locked
-    Deferred,  // readers didn't drain within max_wait
+    Skipped,  // another writer already intent/locked
+    Deferred, // readers didn't drain within max_wait
 }
 
 /// Try to acquire writer on a single index; otherwise skip/defer it.
 pub fn writer_try_lock(
     conn: &mut Connection,
     index: &str,
-    intent_ms: usize,           // e.g., 15_000
-    write_ms: usize,            // e.g., >= expected compaction time
-    max_wait: Duration,         // e.g., 5s
-    poll_every: Duration,       // e.g., 100ms
+    intent_ms: usize,     // e.g., 15_000
+    write_ms: usize,      // e.g., >= expected compaction time
+    max_wait: Duration,   // e.g., 5s
+    poll_every: Duration, // e.g., 100ms
 ) -> redis::RedisResult<LockOutcome> {
     let k = keys_for(index);
     let token = Uuid::new_v4().to_string();
@@ -55,22 +77,26 @@ pub fn writer_try_lock(
     let start = std::time::Instant::now();
     loop {
         let now = now_epoch();
-        let _: i64 = redis::cmd("ZREMRANGEBYSCORE").arg(&k.readers).arg(0).arg(now).query(conn)?;
+        let _: i64 = redis::cmd("ZREMRANGEBYSCORE")
+            .arg(&k.readers)
+            .arg(0)
+            .arg(now)
+            .query(conn)?;
         let remaining: i64 = conn.zcard(&k.readers)?;
 
         if remaining == 0 {
             // Phase 3: take writer lock
             if set_nx_px(conn, &k.wlock, &token, write_ms)? {
-                let _ : i64 = conn.del(&k.wintent)?; // optional cleanup
+                let _: i64 = conn.del(&k.wintent)?; // optional cleanup
                 return Ok(LockOutcome::Acquired { token });
             } else {
-                let _ : i64 = conn.del(&k.wintent)?;
+                let _: i64 = conn.del(&k.wintent)?;
                 return Ok(LockOutcome::Skipped);
             }
         }
 
         if start.elapsed() >= max_wait {
-            let _ : i64 = conn.del(&k.wintent)?;
+            let _: i64 = conn.del(&k.wintent)?;
             return Ok(LockOutcome::Deferred);
         }
 
@@ -85,7 +111,7 @@ pub fn writer_unlock(conn: &mut Connection, index: &str, token: &str) -> Result<
     // (Without Lua, use a small race-tolerant approach.)
     let cur: Option<String> = conn.get(&k.wlock)?;
     if cur.as_deref() == Some(token) {
-        let _ : i64 = conn.del(&k.wlock)?;
+        let _: i64 = conn.del(&k.wlock)?;
     }
     Ok(())
 }

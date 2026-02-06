@@ -13,13 +13,13 @@ compaction_cron_pattern = "0/5 * * * *"
 short_compaction_interval = "10min"
 
 # Skip files larger than this threshold (they're already "compacted")
-compaction_threshold = "10GB"
+compaction_threshold = "1GB"
 
 # Maximum number of files to compact in a single operation
 compaction_file_limit = 200
 
 # Maximum uncompressed size per compaction partition
-max_bucket_size = "20GB"
+max_bucket_size = "2GB"
 
 # Logging level: DEBUG, INFO, WARN, ERROR
 log_level = "DEBUG"
@@ -40,13 +40,13 @@ date_format = "%Y%m%d"
 timeout_seconds = 600
 
 # Batch size for reading parquet files during merging
-read_batch_size = 1638400
+read_batch_size = 200000
 
 # Batch size for writing parquet files during merging
-write_batch_size = 1638400
+write_batch_size = 200000
 
 # Row group size for merged parquet files (default: 256MB)
-row_group_size = "256MB"
+row_group_size = "128MB"
 
 # Legacy: batch_size is still supported for backward compatibility
 # If specified, it sets both read_batch_size and write_batch_size
@@ -54,6 +54,9 @@ row_group_size = "256MB"
 
 # Redis URL for index tracking (optional, will fall back to filesystem)
 redis_url = "redis://localhost:6379"
+
+# TTL of the schema records for each bucket in redis, 0 means forever
+bucket_schema_cache_ttl = 0
 
 [compaction]
 # Set to true to disable compaction entirely

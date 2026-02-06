@@ -14,10 +14,15 @@ variables:
 
 build:
   stage: build
+  image: docker:29-cli
+  services:
+    - name: docker:29-dind
+      alias: docker
+      command: ["--tls=false"]
   before_script:
     - echo "$CI_JOB_TOKEN" | docker login $CI_REGISTRY -u gitlab-ci-token --password-stdin
   script:
-    - set -xe  # Stop on error
+    - set -e  # Stop on error
     - VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
     - echo "Checking if base image $BASE_IMAGE exists..."
     - docker pull "$BASE_IMAGE" || true
@@ -37,6 +42,7 @@ build:
 
 test:
   stage: test
+  image: dregistry.pdmfc.com/rust:1.91
   script:
     - |
       set -e
@@ -57,8 +63,19 @@ deploy:
     - export KUBECONFIG=/tmp/kubeconfig
   script:
     - echo "Deploying to Kubernetes"
-    - kubectl apply -f k8s/compactor.yaml
-    - kubectl -n it6g rollout restart deployment/compactor
+    - kubectl apply -f k8s/scar-compactor.yaml
+    # Remove old compactor components if they exist
+    - |
+      if kubectl -n it6g get daemonset compactor &>/dev/null; then
+        kubectl -n it6g delete daemonset compactor;
+      fi
+      if kubectl -n it6g get service compactor-service &>/dev/null; then
+        kubectl -n it6g delete service compactor-service;
+      fi
+      if kubectl -n it6g get ingress compactor.k8s.itrust6g.pdmfc.com &>/dev/null; then
+        kubectl -n it6g delete ingress compactor.k8s.itrust6g.pdmfc.com;
+      fi
+    - kubectl -n it6g rollout restart daemonset/scar-compactor
   tags:
     - k8s-it6g-gitlab-runner
   rules:
@@ -74,9 +91,39 @@ deploy_dev:
     - export KUBECONFIG=/tmp/kubeconfig
   script:
     - echo "Deploying to Kubernetes"
-    - kubectl apply -f k8s/compactor-dev.yaml
-    - kubectl -n it6g rollout restart deployment/compactor-dev
+    - set -e  # Stop on error
+    - |
+      kubectl apply -f k8s/scar-compactor-dev.yaml
+      kubectl -n it6g rollout restart daemonset/scar-compactor-dev
   tags:
     - k8s-it6g-gitlab-runner
   rules:
     - if: '$CI_COMMIT_BRANCH == "dev"'
+
+deploy_master:
+  stage: deploy
+  image: $PUB_REGISTRY_URL/pdm/kubectl-with-bash:1.33.1
+  before_script:
+    - mkdir -p /tmp
+    - echo "$KUBECONFIG_DATA" | base64 -d > /tmp/kubeconfig
+    - chmod 600 /tmp/kubeconfig
+    - export KUBECONFIG=/tmp/kubeconfig
+  script:
+    - echo "Deploying to Kubernetes"
+    - kubectl apply -f k8s/scar-compactor.yaml
+    # Remove old compactor components if they exist
+    - |
+      if kubectl -n it6g get daemonset compactor &>/dev/null; then
+        kubectl -n it6g delete daemonset compactor;
+      fi
+      if kubectl -n it6g get service compactor-service &>/dev/null; then
+        kubectl -n it6g delete service compactor-service;
+      fi
+      if kubectl -n it6g get ingress compactor.k8s.itrust6g.pdmfc.com &>/dev/null; then
+        kubectl -n it6g delete ingress compactor.k8s.itrust6g.pdmfc.com;
+      fi
+    - kubectl -n it6g rollout restart daemonset/scar-compactor
+  tags:
+    - k8s-it6g-gitlab-runner
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'

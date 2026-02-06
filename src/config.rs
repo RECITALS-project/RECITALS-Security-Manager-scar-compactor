@@ -22,6 +22,8 @@ pub struct CompactorConfig {
     pub write_batch_size: usize,
     pub row_group_size: usize,
     pub store_interval: Duration,
+    // TTL for cached bucket schemas in seconds
+    pub bucket_schema_cache_ttl: u64,
     #[allow(dead_code)]
     pub timeout_seconds: u64,
 }
@@ -45,6 +47,7 @@ impl Default for CompactorConfig {
             row_group_size: 256 * 1024 * 1024, // 256MB
             store_interval: Duration::from_secs(60 * 60), // 60 minutes
             timeout_seconds: 600, // 10 minutes
+            bucket_schema_cache_ttl: 3600, // 1 hour
         }
     }
 }
@@ -163,6 +166,9 @@ pub fn load_config(config_path: Option<&str>) -> anyhow::Result<CompactorConfig>
                 },
                 "store_interval" => {
                     config.store_interval = parse_duration(value)?;
+                },
+                "bucket_schema_cache_ttl" => {
+                    config.bucket_schema_cache_ttl = value.parse::<u64>()?;
                 },
                 _ => {
                     // Unknown key, ignore
