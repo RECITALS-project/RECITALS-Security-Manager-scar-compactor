@@ -83,6 +83,7 @@ deploy_dev:
       set -e  # Stop on error
       echo "Deploying to Kubernetes"
       kubectl apply -f k8s/scar-compactor-dev.yaml
+      sleep 2  # Wait to avoid rapid restart error
       kubectl -n it6g rollout restart daemonset/scar-compactor-dev
   tags:
     - k8s-it6g-gitlab-runner
@@ -102,6 +103,7 @@ deploy_master:
       set -e  # Stop on error
       echo "Deploying to Kubernetes"
       kubectl apply -f k8s/scar-compactor.yaml
+      sleep 2  # Wait to avoid rapid restart error
       kubectl -n it6g rollout restart daemonset/scar-compactor
   tags:
     - k8s-it6g-gitlab-runner
