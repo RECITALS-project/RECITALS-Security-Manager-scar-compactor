@@ -82,9 +82,28 @@ deploy_dev:
     - |
       set -e  # Stop on error
       echo "Deploying to Kubernetes"
-      kubectl apply -f k8s/scar-compactor-dev.yaml
-      sleep 2  # Wait to avoid rapid restart error
-      kubectl -n it6g rollout restart daemonset/scar-compactor-dev
+      VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+      echo "Using version: $VERSION"
+      TIMESTAMP=$(date +%s)
+      CHANGE_CAUSE="version:${VERSION}; branch:${CI_COMMIT_REF_NAME}; user:${GITLAB_USER_LOGIN:-unknown}; commit:${CI_COMMIT_SHORT_SHA}; timestamp:${TIMESTAMP}"
+      HASH=$(echo $RANDOM | md5sum | cut -c1-8)
+      echo "Change cause: $CHANGE_CAUSE; Hash: $HASH"
+      echo "Applying Kubernetes manifests..."
+      kubectl apply -f k8s/scar-compactor-dev.yaml --record=false
+      # Annotate the deployment metadata - this is what rollout history reads
+      echo "Patching PodTemplate annotations: change-cause: $CHANGE_CAUSE, timestamp: $TIMESTAMP, hash: $HASH"
+      kubectl patch daemonset scar-compactor-dev -n it6g --type=json -p="
+      [
+        {\"op\":\"add\",\"path\":\"/spec/template/metadata/annotations\",\"value\":{}},
+        {\"op\":\"add\",\"path\":\"/spec/template/metadata/annotations/ci-change-cause\",\"value\":\"$CHANGE_CAUSE\"},
+        {\"op\":\"add\",\"path\":\"/spec/template/metadata/annotations/ci-timestamp\",\"value\":\"$TIMESTAMP\"},
+        {\"op\":\"add\",\"path\":\"/spec/template/metadata/annotations/ci-hash\",\"value\":\"$HASH\"}
+      ]
+      "
+      echo "Rollout daemonset..."
+      kubectl rollout restart daemonset/scar-compactor-dev -n it6g  
+      kubectl rollout status daemonset/scar-compactor-dev -n it6g --timeout=300s
+      echo "✅ Done"
   tags:
     - k8s-it6g-gitlab-runner
   rules:
@@ -102,9 +121,28 @@ deploy_master:
     - |
       set -e  # Stop on error
       echo "Deploying to Kubernetes"
-      kubectl apply -f k8s/scar-compactor.yaml
-      sleep 2  # Wait to avoid rapid restart error
-      kubectl -n it6g rollout restart daemonset/scar-compactor
+      VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+      echo "Using version: $VERSION"
+      TIMESTAMP=$(date +%s)
+      CHANGE_CAUSE="version:${VERSION}; branch:${CI_COMMIT_REF_NAME}; user:${GITLAB_USER_LOGIN:-unknown}; commit:${CI_COMMIT_SHORT_SHA}; timestamp:${TIMESTAMP}"
+      HASH=$(echo $RANDOM | md5sum | cut -c1-8)
+      echo "Change cause: $CHANGE_CAUSE; Hash: $HASH"
+      echo "Applying Kubernetes manifests..."
+      kubectl apply -f k8s/scar-compactor.yaml --record=false
+      # Annotate the deployment metadata - this is what rollout history reads
+      echo "Patching PodTemplate annotations: change-cause: $CHANGE_CAUSE, timestamp: $TIMESTAMP, hash: $HASH"
+      kubectl patch daemonset scar-compactor -n it6g --type=json -p="
+      [
+        {\"op\":\"add\",\"path\":\"/spec/template/metadata/annotations\",\"value\":{}},
+        {\"op\":\"add\",\"path\":\"/spec/template/metadata/annotations/ci-change-cause\",\"value\":\"$CHANGE_CAUSE\"},
+        {\"op\":\"add\",\"path\":\"/spec/template/metadata/annotations/ci-timestamp\",\"value\":\"$TIMESTAMP\"},
+        {\"op\":\"add\",\"path\":\"/spec/template/metadata/annotations/ci-hash\",\"value\":\"$HASH\"}
+      ]
+      "
+      echo "Rollout daemonset..."
+      kubectl rollout restart daemonset/scar-compactor -n it6g  
+      kubectl rollout status daemonset/scar-compactor -n it6g --timeout=300s
+      echo "✅ Done"
   tags:
     - k8s-it6g-gitlab-runner
   rules:
