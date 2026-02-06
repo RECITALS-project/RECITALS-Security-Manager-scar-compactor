@@ -152,7 +152,22 @@ pub fn get_parquet_file_size(file_path: &str) -> Result<u64> {
         }
     }
     
-    // If metadata doesn't exist, estimate the table size
+    // If table_bytes isn't present, prefer Parquet column chunk uncompressed sizes
+    let mut uncompressed_total = 0u64;
+    for row_group in metadata.row_groups() {
+        for column in row_group.columns() {
+            let size = column.uncompressed_size();
+            if size > 0 {
+                uncompressed_total = uncompressed_total.saturating_add(size as u64);
+            }
+        }
+    }
+    if uncompressed_total > 0 {
+        debug!("Calculated uncompressed size from column metadata for {}: {} bytes", file_path, uncompressed_total);
+        return Ok(uncompressed_total);
+    }
+
+    // If metadata doesn't include uncompressed sizes, estimate the table size
     let num_rows = metadata.file_metadata().num_rows();
     if num_rows == 0 {
         debug!("Parquet file {} has no rows, returning size 0.", file_path);
@@ -182,6 +197,7 @@ pub fn get_parquet_file_size(file_path: &str) -> Result<u64> {
         estimated_bytes += num_rows as u64 * bytes_per_value;
     }
     
+    debug!("Estimated uncompressed size for {} based on schema: {} bytes", file_path, estimated_bytes);
     Ok(estimated_bytes)
 }
 
