@@ -22,7 +22,7 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-body-size: "100m"  # Increased to 100 megabytes
 spec:
   rules:
-  - host: scar-compactor-dev.k8s.itrust6g.pdmfc.com
+  - host: compactor-dev.k8s.itrust6g.pdmfc.com
     http:
       paths:
       - path: /
