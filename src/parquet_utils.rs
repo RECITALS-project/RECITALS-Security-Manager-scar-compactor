@@ -311,7 +311,7 @@ pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read
     // Buffer to accumulate batches before writing
     let mut batch_buffer: Vec<RecordBatch> = Vec::new();
     let mut buffer_rows = 0;
-    let target_buffer_rows = write_batch_size * 100; // Accumulate ~100 batches worth of rows
+    let target_buffer_rows = target_rows_per_group.min(write_batch_size.saturating_mul(4));
 
     // Second pass: process all files with the merged schema
     for (i, input_file) in input_files.iter().enumerate() {
