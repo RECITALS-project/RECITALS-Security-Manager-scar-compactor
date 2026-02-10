@@ -4,6 +4,9 @@
 # Directory where Parquet files are stored
 bucket_store = "./data"
 
+# Enable immediate startup synchronization with Redis
+enable_startup_sync = true
+
 # When will the total compaction work, as a cron pattern with 
 # [seconds, ]minutes, hours, days, months and dows, in UTC.
 # If seconds are not present, they will be added as zero (0)

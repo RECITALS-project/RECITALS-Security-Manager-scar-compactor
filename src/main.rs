@@ -35,6 +35,7 @@ use crate::config::load_config;
 use crate::compactor::FileCompactor;
 use crate::memory_monitor::MemoryMonitor;
 use crate::bucket_info_store::run_bucket_info_store_task;
+use crate::bucket_info_store::run_initial_sync;
 use crate::http_handlers::{
     AppState, health_handler, index_handler, ready_handler, version_handler, 
     memory_handler, compact_handler, RealRedisOps,
@@ -146,14 +147,15 @@ async fn main() -> Result<()> {
                 .help("Use only local file scanner, skip Redis connection")
                 .action(clap::ArgAction::SetTrue)
         )
-        .arg(
-            Arg::new("http-port")
-                .long("http-port")
-                .value_name("PORT")
-                .help("HTTP server port (default: 8080, set to 0 to disable)")
-                .default_value("8080")
-        )
-        .get_matches();
+         .arg(
+             Arg::new("http-port")
+                 .long("http-port")
+                 .value_name("PORT")
+                 .help("HTTP server port (config file default: 8080, set to 0 to disable)")
+                 .num_args(0..=1)
+                 .require_equals(true)
+         )
+         .get_matches();
 
     // Load configuration first
     let config_path = matches.get_one::<String>("config");
@@ -174,10 +176,17 @@ async fn main() -> Result<()> {
         config.redis_url = Some(redis_url.clone());
     }
 
-    // If the ENV variable `HOST_ID` is set, use it as the host ID
-    if let Ok(host_id) = std::env::var("HOST_ID") {
-        config.host_id = host_id;
-    }
+     // If the ENV variable `HOST_ID` is set, use it as the host ID
+     if let Ok(host_id) = std::env::var("HOST_ID") {
+         config.host_id = host_id;
+     }
+
+     // Override http_port only if explicitly provided via command line
+     if let Some(http_port_str) = matches.get_one::<String>("http-port") {
+         if let Ok(port) = http_port_str.parse::<u16>() {
+             config.http_port = port;
+         }
+     }
 
     if matches.get_flag("local-only") {
         config.local_only = true;
@@ -223,8 +232,34 @@ async fn main() -> Result<()> {
     // Create the compactor (no Mutex needed; internal atomic lock coordinates tasks)
     let compactor = Arc::new(FileCompactor::new(config.clone(), running.clone())?);
 
+    // First run the initial sync task (only if Redis is configured and startup sync is enabled)
+    // This ensures Redis is properly populated before any background tasks start
+    if config.redis_url.is_some() && config.enable_startup_sync {
+        info!("🔄 Starting initial sync task...");
+        let config_clone = config.clone();
+        let running_clone = running.clone();
+        if let Err(e) = run_initial_sync(config_clone, running_clone).await {
+            tracing::error!("Initial sync task failed: {}", e);
+        }
+        info!("✅ Initial sync completed, starting background tasks...");
+    }
+
     // Create and start the memory monitor
     let mut memory_monitor = MemoryMonitor::new(running.clone());
+
+    // Run the bucket info store task (only if Redis is configured)
+    let bucket_info_task = if config.redis_url.is_some() && config.bucket_store.is_some() {
+        let config_clone = config.clone();
+        let running_clone = running.clone();
+        Some(tokio::spawn(async move {
+            if let Err(e) = run_bucket_info_store_task(config_clone, running_clone).await {
+                tracing::error!("Bucket info store task failed: {}", e);
+            }
+        }))
+    } else {
+        info!("Bucket info store task disabled (Redis or bucket_store not configured)");
+        None
+    };
 
     // Run the short compaction task with shutdown handling
     let compactor_short = compactor.clone();
@@ -246,56 +281,33 @@ async fn main() -> Result<()> {
     let memory_monitor_task = tokio::spawn(async move {
         memory_monitor.start_monitoring().await;
     });
-    
-    // Run the bucket info store task (only if Redis is configured)
-    let bucket_info_task = if config.redis_url.is_some() && config.bucket_store.is_some() {
-        let config_clone = config.clone();
-        let running_clone = running.clone();
-        Some(tokio::spawn(async move {
-            if let Err(e) = run_bucket_info_store_task(config_clone, running_clone).await {
-                tracing::error!("Bucket info store task failed: {}", e);
-            }
-        }))
-    } else {
-        info!("Bucket info store task disabled (Redis or bucket_store not configured)");
-        None
-    };
 
-    // Run the HTTP server task (if enabled via command line)
-    let http_server_task = if let Some(http_port_str) = matches.get_one::<String>("http-port") {
-        match http_port_str.parse::<u16>() {
-            Ok(port) if port > 0 => {
-                if let Some(redis_url) = &config.redis_url {
-                    let http_addr = SocketAddr::from(([0, 0, 0, 0], port));
-                    let redis_url_clone = redis_url.clone();
-                    let running_clone = running.clone();
-                    Some(tokio::spawn(async move {
-                        if let Err(e) = run_http_server(redis_url_clone, http_addr, running_clone, Some(compactor.clone())).await {
-                            tracing::error!("HTTP server task failed: {}", e);
-                        }
-                    }))
-                } else {
-                    tracing::error!("HTTP server requires Redis to be configured");
-                    None
-                }
-            }
-            Ok(0) => {
-                info!("HTTP server disabled (port set to 0)");
-                None
-            }
-            Ok(_) => {
-                info!("HTTP server disabled (port set to 0)");
-                None
-            }
-            Err(e) => {
-                tracing::error!("Invalid HTTP server port '{}': {}", http_port_str, e);
-                None
-            }
-        }
-    } else {
-        info!("HTTP server disabled (not configured via --http-port)");
-        None
-    };
+     // Determine HTTP port: command line argument takes precedence, then config file, then default
+     let http_port = if let Some(http_port_str) = matches.get_one::<String>("http-port") {
+         http_port_str.parse::<u16>()?
+     } else {
+         config.http_port
+     };
+
+     // Run the HTTP server task (if enabled)
+     let http_server_task = if http_port > 0 {
+         if let Some(redis_url) = &config.redis_url {
+             let http_addr = SocketAddr::from(([0, 0, 0, 0], http_port));
+             let redis_url_clone = redis_url.clone();
+             let running_clone = running.clone();
+             Some(tokio::spawn(async move {
+                 if let Err(e) = run_http_server(redis_url_clone, http_addr, running_clone, Some(compactor.clone())).await {
+                     tracing::error!("HTTP server task failed: {}", e);
+                 }
+             }))
+         } else {
+             tracing::error!("HTTP server requires Redis to be configured");
+             None
+         }
+     } else {
+         info!("HTTP server disabled (port set to 0)");
+         None
+     };
 
     // Wait for shutdown signal
     while running.load(Ordering::Relaxed) {

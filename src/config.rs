@@ -26,6 +26,16 @@ pub struct CompactorConfig {
     pub bucket_schema_cache_ttl: u64,
     #[allow(dead_code)]
     pub timeout_seconds: u64,
+    pub enable_startup_sync: bool,
+
+    // HTTP server configuration
+    pub http_port: u16,
+
+    // New compactor section - these fields are for future use and configuration file compatibility
+    #[allow(dead_code)]
+    pub sync_on_startup: bool,
+    #[allow(dead_code)]
+    pub background_sync: bool,
 }
 
 impl Default for CompactorConfig {
@@ -33,8 +43,8 @@ impl Default for CompactorConfig {
         Self {
             bucket_store: Some(PathBuf::from("./data")),
             compaction_cron_pattern: Schedule::from_str("0 */5 * * * *").unwrap(), // Every 5 minutes
-            short_compaction_interval: Duration::from_secs(60), // 1 minute
-            compaction_threshold: 100 * 1024 * 1024, // 100MB
+            short_compaction_interval: Duration::from_secs(60),                    // 1 minute
+            compaction_threshold: 100 * 1024 * 1024,                               // 100MB
             compaction_file_limit: 200,
             max_bucket_size: 1024 * 1024 * 1024, // 1GB
             log_level: "INFO".to_string(),
@@ -44,17 +54,21 @@ impl Default for CompactorConfig {
             host_id: std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string()),
             read_batch_size: 16384,
             write_batch_size: 16384,
-            row_group_size: 256 * 1024 * 1024, // 256MB
+            row_group_size: 256 * 1024 * 1024,            // 256MB
             store_interval: Duration::from_secs(60 * 60), // 60 minutes
-            timeout_seconds: 600, // 10 minutes
+            sync_on_startup: false,
+            background_sync: false,
+            enable_startup_sync: false,    // Disabled by default
+            timeout_seconds: 600,          // 10 minutes
             bucket_schema_cache_ttl: 3600, // 1 hour
+            http_port: 8080,               // Default HTTP server port
         }
     }
 }
 
 pub fn load_config(config_path: Option<&str>) -> anyhow::Result<CompactorConfig> {
     let mut config = CompactorConfig::default();
-    
+
     // Determine which config file to use
     let path_to_use = match config_path {
         Some(path) => path.to_string(),
@@ -68,108 +82,122 @@ pub fn load_config(config_path: Option<&str>) -> anyhow::Result<CompactorConfig>
             }
         }
     };
-    
+
     let content = std::fs::read_to_string(&path_to_use)?;
-    
+
     // Simple TOML parser for our specific use case
     let mut in_collector_section = false;
     let mut found_any_section = false;
-    
+
     for line in content.lines() {
         let line = line.trim();
-        
+
         // Skip empty lines and comments
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        
+
         // Check for section headers
         if line.starts_with('[') && line.ends_with(']') {
             found_any_section = true;
-            let section_name = &line[1..line.len()-1];
-            in_collector_section = section_name == "collector";
+            let section_name = &line[1..line.len() - 1];
+            in_collector_section = section_name == "collector" || section_name == "compactor";
             continue;
         }
-        
+
         // If no sections found yet, assume we're in the root/default section
         // If we found sections but not in collector section, skip
         if found_any_section && !in_collector_section {
             continue;
         }
-        
+
         // Parse key = value pairs
         if let Some(eq_pos) = line.find('=') {
             let key = line[..eq_pos].trim();
             let value = line[eq_pos + 1..].trim();
-            
+
             // Check for malformed lines (like unclosed brackets)
             if line.contains('[') && !line.contains(']') {
                 return Err(anyhow::anyhow!("Malformed configuration line: {}", line));
             }
-            
+
             // Remove quotes if present
-            let value = if (value.starts_with('"') && value.ends_with('"')) || 
-                          (value.starts_with('\'') && value.ends_with('\'')) {
-                &value[1..value.len()-1]
+            let value = if (value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\''))
+            {
+                &value[1..value.len() - 1]
             } else {
                 value
             };
-            
+
             match key {
                 "bucket_store" => {
                     config.bucket_store = Some(PathBuf::from(value));
-                },
+                }
                 "compaction_cron_pattern" => {
                     config.compaction_cron_pattern = parse_cron_pattern(value)?;
-                },
+                }
                 "short_compaction_interval" => {
                     config.short_compaction_interval = parse_duration(value)?;
-                },
+                }
                 "compaction_threshold" => {
                     config.compaction_threshold = parse_size(value)?;
-                },
+                }
                 "compaction_file_limit" => {
                     config.compaction_file_limit = value.parse::<usize>()?;
-                },
+                }
                 "max_bucket_size" => {
                     config.max_bucket_size = parse_size(value)?;
-                },
+                }
                 "log_level" => {
                     config.log_level = value.to_string();
-                },
+                }
                 "date_format" => {
                     config.date_format = value.to_string();
-                },
+                }
                 "local_only" => {
                     config.local_only = value.parse::<bool>()?;
-                },
+                }
                 "redis_url" => {
                     config.redis_url = Some(value.to_string());
-                },
+                }
                 "timeout_seconds" => {
                     config.timeout_seconds = value.parse::<u64>()?;
-                },
+                }
                 "batch_size" => {
                     // Handle legacy batch_size for backward compatibility
                     let size = value.parse::<usize>()?;
                     config.read_batch_size = size;
                     config.write_batch_size = size;
-                },
+                }
                 "read_batch_size" => {
                     config.read_batch_size = value.parse::<usize>()?;
-                },
+                }
                 "write_batch_size" => {
                     config.write_batch_size = value.parse::<usize>()?;
-                },
+                }
                 "row_group_size" => {
                     config.row_group_size = parse_size(value)? as usize;
-                },
+                }
                 "store_interval" => {
                     config.store_interval = parse_duration(value)?;
-                },
+                }
                 "bucket_schema_cache_ttl" => {
                     config.bucket_schema_cache_ttl = value.parse::<u64>()?;
-                },
+                }
+                "enable_startup_sync" => {
+                    config.enable_startup_sync = value.parse::<bool>()?;
+                }
+                "sync_on_startup" => {
+                    config.sync_on_startup = value.parse::<bool>()?;
+                }
+                "background_sync" => {
+                    config.background_sync = value.parse::<bool>()?;
+                }
+                "http_port" => {
+                    config.http_port = value.parse::<u16>()?;
+                }
+                // Note: data_directory is deprecated, use bucket_store instead
                 _ => {
                     // Unknown key, ignore
                 }
@@ -180,7 +208,7 @@ pub fn load_config(config_path: Option<&str>) -> anyhow::Result<CompactorConfig>
             return Err(anyhow::anyhow!("Malformed configuration line: {}", line));
         }
     }
-    
+
     Ok(config)
 }
 
@@ -189,7 +217,10 @@ fn parse_duration(s: &str) -> anyhow::Result<Duration> {
         let num = s.trim_end_matches("s").parse::<u64>()?;
         Ok(Duration::from_secs(num))
     } else if s.ends_with("m") || s.ends_with("min") {
-        let num = s.trim_end_matches("min").trim_end_matches("m").parse::<u64>()?;
+        let num = s
+            .trim_end_matches("min")
+            .trim_end_matches("m")
+            .parse::<u64>()?;
         Ok(Duration::from_secs(num * 60))
     } else if s.ends_with("h") {
         let num = s.trim_end_matches("h").parse::<u64>()?;
@@ -224,11 +255,11 @@ pub fn parse_cron_pattern(s: &str) -> anyhow::Result<Schedule> {
     // Expand nicknames to standard 5-field form (no seconds).
     let expanded = match trimmed {
         "@yearly" | "@annually" => "0 0 1 1 *",
-        "@monthly"              => "0 0 1 * *",
-        "@weekly"               => "0 0 * * 0",
-        "@daily" | "@midnight"  => "0 0 * * *",
-        "@hourly"               => "0 * * * *",
-        "@reboot"               => bail!("'@reboot' is not supported"),
+        "@monthly" => "0 0 1 * *",
+        "@weekly" => "0 0 * * 0",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@hourly" => "0 * * * *",
+        "@reboot" => bail!("'@reboot' is not supported"),
         _ => trimmed,
     };
 
@@ -246,8 +277,7 @@ pub fn parse_cron_pattern(s: &str) -> anyhow::Result<Schedule> {
         canonical
     };
 
-    Schedule::from_str(&with_seconds)
-        .with_context(|| format!("invalid cron expression: '{s}'"))
+    Schedule::from_str(&with_seconds).with_context(|| format!("invalid cron expression: '{s}'"))
 }
 
 #[cfg(test)]
@@ -259,9 +289,12 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = CompactorConfig::default();
-        
+
         assert_eq!(config.bucket_store, Some(PathBuf::from("./data")));
-        assert_eq!(config.compaction_cron_pattern, Schedule::from_str("0 */5 * * * *").unwrap());
+        assert_eq!(
+            config.compaction_cron_pattern,
+            Schedule::from_str("0 */5 * * * *").unwrap()
+        );
         assert_eq!(config.short_compaction_interval, Duration::from_secs(60));
         assert_eq!(config.compaction_threshold, 100 * 1024 * 1024);
         assert_eq!(config.compaction_file_limit, 200);
@@ -278,7 +311,9 @@ mod tests {
     #[test]
     fn test_load_config_from_file() {
         let mut temp_file = NamedTempFile::new().unwrap();
-        writeln!(temp_file, r#"
+        writeln!(
+            temp_file,
+            r#"
 [collector]
 bucket_store = "/tmp/test-data"
 compaction_cron_pattern = "*/5 * * * *"
@@ -293,12 +328,17 @@ local_only = true
 read_batch_size = 8192
 write_batch_size = 8192
 timeout_seconds = 300
-        "#).unwrap();
+        "#
+        )
+        .unwrap();
 
         let config = load_config(Some(temp_file.path().to_str().unwrap())).unwrap();
-        
+
         assert_eq!(config.bucket_store, Some(PathBuf::from("/tmp/test-data")));
-        assert_eq!(config.compaction_cron_pattern, Schedule::from_str("0 */5 * * * *").unwrap());
+        assert_eq!(
+            config.compaction_cron_pattern,
+            Schedule::from_str("0 */5 * * * *").unwrap()
+        );
         assert_eq!(config.short_compaction_interval, Duration::from_secs(10));
         assert_eq!(config.compaction_threshold, 50 * 1024 * 1024);
         assert_eq!(config.compaction_file_limit, 100);
@@ -325,7 +365,7 @@ timeout_seconds = 300
         assert_eq!(parse_size("1024B").unwrap(), 1024);
         assert_eq!(parse_size("1000").unwrap(), 1000);
         assert_eq!(parse_size("1GB").unwrap(), 1024 * 1024 * 1024);
-        
+
         // Test error cases
         assert!(parse_size("invalid").is_err());
         assert!(parse_size("").is_err());
@@ -336,9 +376,12 @@ timeout_seconds = 300
     fn test_config_clone() {
         let config = CompactorConfig::default();
         let cloned_config = config.clone();
-        
+
         assert_eq!(config.bucket_store, cloned_config.bucket_store);
-        assert_eq!(config.compaction_threshold, cloned_config.compaction_threshold);
+        assert_eq!(
+            config.compaction_threshold,
+            cloned_config.compaction_threshold
+        );
         assert_eq!(config.log_level, cloned_config.log_level);
     }
 
@@ -346,7 +389,7 @@ timeout_seconds = 300
     fn test_config_debug() {
         let config = CompactorConfig::default();
         let debug_string = format!("{:?}", config);
-        
+
         assert!(debug_string.contains("CompactorConfig"));
         assert!(debug_string.contains("bucket_store"));
         assert!(debug_string.contains("compaction_threshold"));
