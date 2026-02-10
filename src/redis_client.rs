@@ -1,10 +1,10 @@
 use anyhow::Result;
+use chrono::Utc;
 use redis::{Client, Commands, Connection};
 use std::collections::{HashMap, HashSet};
-use tracing::{warn, debug};
+use tracing::{debug, warn};
 
 use crate::model::{index_meta, BucketInfo};
-
 
 pub struct RedisClient {
     client: Client,
@@ -20,7 +20,7 @@ impl RedisClient {
 
         Ok(Self { client, host_id })
     }
-    
+
     pub fn get_connection(&self) -> Result<Connection> {
         Ok(self.client.get_connection()?)
     }
@@ -28,7 +28,7 @@ impl RedisClient {
     pub fn build_bucket_ids_key(&self, index: &str) -> String {
         format!("bucket_ids:{}:{}", self.host_id, index)
     }
-    
+
     pub fn build_bucket_key(&self, index: &str, bucket_id: &str) -> String {
         format!("buckets:{}:{}:{}", self.host_id, index, bucket_id)
     }
@@ -40,11 +40,11 @@ impl RedisClient {
     pub fn build_buckets_new_key(&self, index: &str) -> String {
         format!("buckets_new:{}:{}", self.host_id, index)
     }
-    
+
     pub fn build_index_new_key(&self) -> String {
         format!("index_new:{}", self.host_id)
     }
-    
+
     pub fn build_index_meta_key(&self, index: &str) -> String {
         format!("index_metadata:{}:{}", self.host_id, index)
     }
@@ -53,23 +53,29 @@ impl RedisClient {
         format!("schema:{}:{}:{}", self.host_id, index, bucket_id)
     }
 
-    pub fn cache_bucket_schema(&self, index: &str, bucket_id: &str, schema: &std::collections::HashMap<String, String>) -> Result<()> {
+    pub fn cache_bucket_schema(
+        &self,
+        index: &str,
+        bucket_id: &str,
+        schema: &std::collections::HashMap<String, String>,
+    ) -> Result<()> {
         let mut conn = self.get_connection()?;
         let key = self.build_schema_key(index, bucket_id);
-        let items: Vec<(String, String)> = schema.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let items: Vec<(String, String)> =
+            schema.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         // Store the schema hash WITHOUT expiry (infinite TTL)
         let _: () = conn.hset_multiple(&key, &items)?;
         Ok(())
     }
 
-/* Avoid warning on unused function ...
-    pub fn get_bucket_schema(&self, index: &str, bucket_id: &str) -> Result<std::collections::HashMap<String, String>> {
-        let mut conn = self.get_connection()?;
-        let key = self.build_schema_key(index, bucket_id);
-        let schema_map: std::collections::HashMap<String, String> = conn.hgetall(&key)?;
-        Ok(schema_map)
-    }
- */
+    /* Avoid warning on unused function ...
+       pub fn get_bucket_schema(&self, index: &str, bucket_id: &str) -> Result<std::collections::HashMap<String, String>> {
+           let mut conn = self.get_connection()?;
+           let key = self.build_schema_key(index, bucket_id);
+           let schema_map: std::collections::HashMap<String, String> = conn.hgetall(&key)?;
+           Ok(schema_map)
+       }
+    */
     pub fn delete_bucket_schema(&self, index: &str, bucket_id: &str) -> Result<()> {
         let mut conn = self.get_connection()?;
         let key = self.build_schema_key(index, bucket_id);
@@ -87,7 +93,7 @@ impl RedisClient {
 
         Ok(indexes)
     }
-    
+
     pub fn get_indexes(&self) -> Result<Vec<String>> {
         let mut conn = self.get_connection()?;
         let key = self.build_index_list_key();
@@ -98,15 +104,17 @@ impl RedisClient {
 
         Ok(indexes)
     }
-    
+
     pub fn get_new_bucket_ids(&self, index: &str) -> Result<Vec<String>> {
         let mut conn = self.get_connection()?;
         let key = self.build_buckets_new_key(index);
-        debug!("Fetching new bucket IDs for index: {} with key: {}", index, key);
+        debug!(
+            "Fetching new bucket IDs for index: {} with key: {}",
+            index, key
+        );
         let bucket_ids: Vec<String> = conn.smembers(&key)?;
         Ok(bucket_ids)
     }
-
 
     pub fn get_bucket_ids(&self, index: &str) -> Result<Vec<String>> {
         let mut conn = self.get_connection()?;
@@ -116,7 +124,7 @@ impl RedisClient {
         Ok(bucket_ids)
     }
 
-        /// Get all bucket keys for the host from Redis
+    /// Get all bucket keys for the host from Redis
     pub fn get_host_bucket_keys(&self) -> Result<HashSet<String>> {
         let indexes = self.get_indexes()?;
         let mut bucket_keys = HashSet::new();
@@ -143,7 +151,11 @@ impl RedisClient {
             return Ok(Vec::new());
         }
 
-        debug!("Fetching file locations for {} buckets on index: {} using pipeline", bucket_ids.len(), index);
+        debug!(
+            "Fetching file locations for {} buckets on index: {} using pipeline",
+            bucket_ids.len(),
+            index
+        );
 
         // Build a pipeline of HGETs for the "file_location" field
         let mut pipe = redis::pipe();
@@ -162,18 +174,18 @@ impl RedisClient {
     pub fn get_bucket_info(&self, index: &str, bucket_id: &str) -> Result<Option<BucketInfo>> {
         let mut conn = self.get_connection()?;
         let key = self.build_bucket_key(index, bucket_id);
-        
+
         // Fetch the bucket info from Redis
         let bucket_info_map: HashMap<String, String> = conn.hgetall(&key)?;
-        
+
         if bucket_info_map.is_empty() {
             return Ok(None);
         }
 
         Ok(BucketInfo::from_redis_map(&bucket_info_map))
     }
-    
-    pub fn remove_bucket_file(&self, index : &str, bucket_id: &str) -> Result<()> {
+
+    pub fn remove_bucket_file(&self, index: &str, bucket_id: &str) -> Result<()> {
         let mut conn = self.get_connection()?;
         let key = self.build_bucket_key(index, bucket_id);
 
@@ -189,28 +201,37 @@ impl RedisClient {
         // Retrive bucket info before deletion
         let bucket_info: Option<BucketInfo> = self.get_bucket_info(index, bucket_id)?;
         if bucket_info.is_none() {
-            warn!("Bucket file not found for index: {}, bucket_id: {}", index, bucket_id);
+            warn!(
+                "Bucket file not found for index: {}, bucket_id: {}",
+                index, bucket_id
+            );
         }
         // 2) Remove the key buckets:<host_id>:<index>:<bucket_id>
         let deleted_count: i32 = conn.del(&key)?;
-        if deleted_count == 0 { 
-            warn!("Failed to delete bucket file for index: {}, bucket_id: {}", index, bucket_id);
+        if deleted_count == 0 {
+            warn!(
+                "Failed to delete bucket file for index: {}, bucket_id: {}",
+                index, bucket_id
+            );
         }
 
         // 3) Remove cached schema for this bucket if present
         let schema_key = self.build_schema_key(index, bucket_id);
-        let _ : i32 = conn.del(&schema_key)?;
+        let _: i32 = conn.del(&schema_key)?;
 
         // Update metadata in index_metadata
         let index_meta_key = self.build_index_meta_key(index);
         let current_index_meta_hash: HashMap<String, String> = conn.hgetall(&index_meta_key)?;
         let current = index_meta::IndexMeta::from_map(&current_index_meta_hash);
-        
+
         // if bucket start_time is equal to current start_time, or none, force update index metadata
         // if bucket end_time is equal to current end_time, or none, force update index metadata
-        if current.start_time.is_none() || bucket_info.is_none() || bucket_info.as_ref().unwrap().start_time <= current.start_time.unwrap()  ||
-            current.end_time.is_none() || bucket_info.as_ref().unwrap().end_time >= current.end_time.unwrap() {
-            
+        if current.start_time.is_none()
+            || bucket_info.is_none()
+            || bucket_info.as_ref().unwrap().start_time <= current.start_time.unwrap()
+            || current.end_time.is_none()
+            || bucket_info.as_ref().unwrap().end_time >= current.end_time.unwrap()
+        {
             // 3) Update the index metadata in Redis index_metadata:<host_id>:<index>
             let bucket_len = self.update_index_metadata(index)?;
 
@@ -218,7 +239,7 @@ impl RedisClient {
                 // If there are no bucket infos, we can set start_time and end_time to None
                 let index_metadata_key = self.build_index_meta_key(index);
                 let mut conn = self.get_connection()?;
-                
+
                 // delete index metadata
                 // 1) Remove the index metadata from Redis key index_metadata:<host_id>:<index>
                 let _: () = conn.del(index_metadata_key)?;
@@ -238,7 +259,7 @@ impl RedisClient {
         Ok(())
     }
 
-    pub fn remove_new_index(&self, index : &str) -> Result<()> {
+    pub fn remove_new_index(&self, index: &str) -> Result<()> {
         let mut conn = self.get_connection()?;
         // 1) Remove the index key from the new bucket list
         let new_bucket_list_key = self.build_buckets_new_key(index);
@@ -318,17 +339,16 @@ impl RedisClient {
     /// This will calculate the new start_time and end_time based on the bucket infos
     /// If there are no bucket infos, it will delete the index metadata
     /// Return the number of buckets that remained after the update
-    fn update_index_metadata(&self, index : &str) -> Result<usize> {
+    fn update_index_metadata(&self, index: &str) -> Result<usize> {
         let bucket_infos = self.get_bucket_infos(index)?;
 
-        if bucket_infos.is_empty(){
+        if bucket_infos.is_empty() {
             return Ok(0);
         }
 
         // calculate the new start_time and end_time
         let mut start_time = None;
         let mut end_time = None;
-
 
         for bucket_info in &bucket_infos {
             if start_time.is_none() || bucket_info.start_time < start_time.unwrap() {
@@ -351,7 +371,7 @@ impl RedisClient {
 
         Ok(bucket_infos.len())
     }
-    
+
     pub fn add_index_for_later_compaction(&self, index: &str) -> Result<()> {
         let index_key = "compact_later_indexes";
         let mut conn = self.get_connection()?;
@@ -373,6 +393,148 @@ impl RedisClient {
         Ok(count)
     }
 
+    // === Metadata Synchronization Methods ===
+
+    /// Get all bucket keys for a specific index and host
+    #[allow(dead_code)]
+    pub fn get_bucket_keys(&self, index: &str) -> Result<Vec<String>> {
+        let bucket_ids = self.get_bucket_ids(index)?;
+        let mut bucket_keys = Vec::new();
+
+        for bucket_id in bucket_ids {
+            bucket_keys.push(self.build_bucket_key(index, &bucket_id));
+        }
+
+        Ok(bucket_keys)
+    }
+
+    /// Get all bucket IDs for a host (across all indexes)
+    #[allow(dead_code)]
+    pub fn get_all_bucket_ids(&self, index: &str) -> Result<HashSet<String>> {
+        let bucket_ids = self.get_bucket_ids(index)?;
+        Ok(bucket_ids.into_iter().collect())
+    }
+
+    /// Delete bucket metadata from Redis
+    #[allow(dead_code)]
+    pub fn delete_bucket_metadata(&self, redis_key: &str) -> Result<()> {
+        let mut conn = self.get_connection()?;
+
+        // Extract index and bucket_id from the key
+        let parts: Vec<&str> = redis_key.split(':').collect();
+        if parts.len() != 4 || parts[0] != "buckets" {
+            return Err(anyhow::anyhow!("Invalid Redis key format: {}", redis_key));
+        }
+
+        let host_id = parts[1];
+        let index = parts[2];
+        let bucket_id = parts[3];
+
+        // Verify this matches our host_id
+        if host_id != self.host_id {
+            return Err(anyhow::anyhow!(
+                "Host ID mismatch: {} != {}",
+                host_id,
+                self.host_id
+            ));
+        }
+
+        // Remove from bucket_ids set
+        let bucket_ids_key = self.build_bucket_ids_key(index);
+        let _: () = conn.srem(&bucket_ids_key, bucket_id)?;
+
+        // Remove from new buckets set if present
+        let new_buckets_key = self.build_buckets_new_key(index);
+        let _: () = conn.srem(&new_buckets_key, bucket_id)?;
+
+        // Delete the bucket metadata
+        let deleted_count: i32 = conn.del(redis_key)?;
+        if deleted_count == 0 {
+            warn!("Failed to delete bucket metadata: {}", redis_key);
+        }
+
+        // Delete cached schema if present
+        let schema_key = self.build_schema_key(index, bucket_id);
+        let _: () = conn.del(&schema_key)?;
+
+        // Update index metadata
+        let remaining_count = self.update_index_metadata(index)?;
+
+        // If no buckets remain, clean up index metadata
+        if remaining_count == 0 {
+            let index_meta_key = self.build_index_meta_key(index);
+            let _: () = conn.del(&index_meta_key)?;
+
+            let index_list_key = self.build_index_list_key();
+            let _: () = conn.srem(&index_list_key, index)?;
+
+            let index_new_key = self.build_index_new_key();
+            let _: () = conn.srem(&index_new_key, index)?;
+        }
+
+        Ok(())
+    }
+
+    /// Update file location in bucket metadata
+    #[allow(dead_code)]
+    pub fn update_file_location(&self, redis_key: &str, new_path: &str) -> Result<()> {
+        let mut conn = self.get_connection()?;
+        let _: () = conn.hset(redis_key, "file_location", new_path)?;
+        Ok(())
+    }
+
+    /// Create bucket metadata for a new file
+    #[allow(dead_code)]
+    pub fn create_bucket_metadata(
+        &self,
+        _redis_key: &str,
+        bucket_id: &str,
+        index: &str,
+        file_path: &str,
+        metadata: &crate::model::ParquetMetadata,
+    ) -> Result<()> {
+        // Create bucket info
+        let bucket_info = BucketInfo {
+            bucket_id: bucket_id.to_string(),
+            index: index.to_string(),
+            file_location: file_path.to_string(),
+            record_count: metadata.record_count as usize,
+            start_time: metadata
+                .start_time
+                .as_deref()
+                .and_then(|s| s.parse::<chrono::DateTime<Utc>>().ok())
+                .unwrap_or_else(|| chrono::Utc::now()),
+            end_time: metadata
+                .end_time
+                .as_deref()
+                .and_then(|s| s.parse::<chrono::DateTime<Utc>>().ok())
+                .unwrap_or_else(|| chrono::Utc::now()),
+            uncompressed_file_size: metadata.uncompressed_size,
+            cpu_usage: 0.0,
+            last_event_reception_time: None,
+        };
+
+        // Add bucket info using existing method
+        self.add_bucket_info(&bucket_info)?;
+
+        Ok(())
+    }
+
+    /// Check if a Redis key exists
+    #[allow(dead_code)]
+    pub fn exists(&self, key: &str) -> Result<bool> {
+        let mut conn = self.get_connection()?;
+        let exists: bool = conn.exists(key)?;
+        Ok(exists)
+    }
+
+    /// Get file location from Redis key
+    #[allow(dead_code)]
+    pub fn get_file_location(&self, redis_key: &str) -> Result<String> {
+        let mut conn = self.get_connection()?;
+        let location: String = conn.hget(redis_key, "file_location")?;
+        Ok(location)
+    }
 }
 
 // Mock implementation for when Redis is not available
@@ -384,10 +546,10 @@ impl LocalFileScanner {
     pub fn new(base_path: std::path::PathBuf) -> Self {
         Self { base_path }
     }
-    
+
     pub fn get_indexes(&self) -> Result<Vec<String>> {
         let mut indexes = HashSet::new();
-        
+
         if self.base_path.exists() {
             for entry in std::fs::read_dir(&self.base_path)? {
                 let entry = entry?;
@@ -398,16 +560,20 @@ impl LocalFileScanner {
                 }
             }
         }
-        
+
         Ok(indexes.into_iter().collect())
     }
-    
+
     pub fn get_bucket_files(&self, index: &str) -> Result<Vec<String>> {
         let index_path = self.base_path.join(index);
         let mut files = Vec::new();
-        
+
         // log the path being scanned
-        debug!("Scanning local path for index {}: {}", index, index_path.display());
+        debug!(
+            "Scanning local path for index {}: {}",
+            index,
+            index_path.display()
+        );
         if index_path.exists() {
             // go inside the buckets directory
             let index_path = index_path.join("buckets");
@@ -428,7 +594,7 @@ impl LocalFileScanner {
         } else {
             warn!("Index path does not exist: {}", index_path.display());
         }
-        
+
         Ok(files)
     }
 

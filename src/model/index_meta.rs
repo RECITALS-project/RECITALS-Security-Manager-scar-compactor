@@ -10,21 +10,30 @@ pub struct IndexMeta {
 }
 
 impl IndexMeta {
-
     /// Create an IndexMeta from a HashMap
     pub fn from_map(map: &HashMap<String, String>) -> IndexMeta {
-        let start_time = map.get("start_time").and_then(|s| s.parse::<DateTime<Utc>>().ok());
-        let end_time = map.get("end_time").and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        let start_time = map
+            .get("start_time")
+            .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        let end_time = map
+            .get("end_time")
+            .and_then(|s| s.parse::<DateTime<Utc>>().ok());
         Self {
             start_time,
             end_time,
         }
     }
-    
+
     pub(crate) fn to_vec(&self) -> [(String, String); 2] {
         [
-            ("start_time".to_string(), self.start_time.map(|t| t.to_rfc3339()).unwrap_or_default()),
-            ("end_time".to_string(), self.end_time.map(|t| t.to_rfc3339()).unwrap_or_default()),
+            (
+                "start_time".to_string(),
+                self.start_time.map(|t| t.to_rfc3339()).unwrap_or_default(),
+            ),
+            (
+                "end_time".to_string(),
+                self.end_time.map(|t| t.to_rfc3339()).unwrap_or_default(),
+            ),
         ]
     }
 }

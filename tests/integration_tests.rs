@@ -30,6 +30,10 @@ async fn test_compactor_integration() {
         timeout_seconds: 60,
         row_group_size: 256 * 1024 * 1024,
         bucket_schema_cache_ttl: 3600,
+        enable_startup_sync: false,
+        http_port: 8080,
+        sync_on_startup: false,
+        background_sync: false,
     };
     
     let running = Arc::new(AtomicBool::new(true));
