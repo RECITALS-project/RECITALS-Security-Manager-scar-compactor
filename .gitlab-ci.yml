@@ -42,7 +42,7 @@ build:
 
 test:
   stage: test
-  neeeds:
+  needs:
     - build
   image: dregistry.pdmfc.com/rust:1.91
   script:
