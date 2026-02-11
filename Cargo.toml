@@ -1,6 +1,6 @@
 [package]
 name = "compactor"
-version = "0.1.16"
+version = "0.1.19"
 edition = "2021"
 
 [features]
@@ -20,7 +20,7 @@ tower-http = { version = "0.6.6", default-features = false, features = ["trace"]
 serde = { version = "1.0", features = ["derive"], default-features = false }
 serde_json = { version = "1.0", default-features = false }
 arrow = { version = "57.0.0", default-features = false, features = ["chrono-tz"] }
-parquet = { version = "57.0.0", features = ["arrow", "snap"], default-features = false }
+parquet = { version = "57.0.0", features = ["arrow", "snap", "zstd"], default-features = false }
 arrow-cast = { version = "57.0.0", default-features = false }
 glob = { version = "0.3", default-features = false }
 regex = { version = "1.0", default-features = false }
