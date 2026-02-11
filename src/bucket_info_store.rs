@@ -9,7 +9,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::CompactorConfig;
 use crate::model::BucketInfo;
-use crate::parquet_utils::get_parquet_file_info;
+use crate::parquet_utils::{get_parquet_file_info, move_to_broken};
 use crate::redis_client::RedisClient;
 use crate::timestamp::smart_strptime;
 
@@ -40,7 +40,7 @@ impl BucketInfoStore {
             .ok_or_else(|| anyhow!("bucket_store is required"))?;
 
         let pattern = format!(
-            r"^{}/[^/]*/{}/.*\.parquet$",
+            r"^{}/[^/]*/{}/[^/]*\.parquet$",
             regex::escape(&bucket_store.to_string_lossy()),
             BUCKETS_STR
         );
@@ -105,15 +105,20 @@ impl BucketInfoStore {
         let total_start_time = Instant::now();
 
         // Get existing Redis keys
-        let redis_keys = if let Some(redis_client) = &self.redis_client {
-            redis_client.get_host_bucket_keys()?
+        let (redis_keys_from_sets, redis_hash_keys) = if let Some(redis_client) = &self.redis_client
+        {
+            (
+                redis_client.get_host_bucket_keys()?,
+                redis_client.get_host_bucket_hash_keys()?,
+            )
         } else {
-            HashSet::new()
+            (HashSet::new(), HashSet::new())
         };
 
         debug!(
-            "Redis keys before scan: {} ({:.2}s)",
-            redis_keys.len(),
+            "Redis keys before scan (sets): {}, hash keys: {} ({:.2}s)",
+            redis_keys_from_sets.len(),
+            redis_hash_keys.len(),
             total_start_time.elapsed().as_secs_f64()
         );
 
@@ -133,9 +138,11 @@ impl BucketInfoStore {
         // Remove stale Redis keys
         if let Some(redis_client) = &self.redis_client {
             let proc_start_time = Instant::now();
-            let keys_to_remove: HashSet<_> = redis_keys.difference(&fs_keys).collect();
+            let stale_keys_from_sets: HashSet<_> = redis_keys_from_sets.difference(&fs_keys).collect();
+            let orphan_hash_keys: HashSet<_> = redis_hash_keys.difference(&fs_keys).collect();
 
-            for key in keys_to_remove.iter() {
+            // 1) Remove keys tracked by set metadata but missing on filesystem
+            for key in stale_keys_from_sets.iter() {
                 if !self.running.load(Ordering::Relaxed) {
                     info!("Stopping store_parquet_buckets_info due to shutdown signal.");
                     return Ok(());
@@ -152,9 +159,23 @@ impl BucketInfoStore {
                 }
             }
 
+            // 2) Remove orphan hash keys discovered by SCAN (not present in filesystem)
+            for key in orphan_hash_keys.iter() {
+                if !self.running.load(Ordering::Relaxed) {
+                    info!("Stopping store_parquet_buckets_info due to shutdown signal.");
+                    return Ok(());
+                }
+
+                if redis_client.exists(key)? {
+                    redis_client.delete_bucket_metadata(key)?;
+                    debug!("Removed orphan bucket hash key: {}", key);
+                }
+            }
+
             debug!(
-                "Removed {} stale keys from Redis ({:.2}s)",
-                keys_to_remove.len(),
+                "Removed {} stale set-tracked keys and {} orphan hash keys from Redis ({:.2}s)",
+                stale_keys_from_sets.len(),
+                orphan_hash_keys.len(),
                 proc_start_time.elapsed().as_secs_f64()
             );
         }
@@ -295,11 +316,14 @@ impl BucketInfoStore {
                 Ok(info) => info,
                 Err(e) => {
                     warn!(
-                        "Error reading Parquet {} metadata: {} - skipping ({:.2}s)",
+                        "Error reading Parquet {} metadata: {} - moving to broken and skipping ({:.2}s)",
                         file_path_str,
                         e,
                         proc_start_time.elapsed().as_secs_f64()
                     );
+                    if let Err(move_err) = move_to_broken(&file_path_str) {
+                        warn!("Failed to move file to broken: {}", move_err);
+                    }
                     return Ok(None);
                 }
             };
@@ -415,19 +439,22 @@ impl BucketInfoStore {
         info!("📁 Bucket store path: {:?}", bucket_path);
 
         // Step 1: Get existing Redis keys
-        let redis_keys = if let Some(redis_client) = &self.redis_client {
+        let (redis_keys_from_sets, redis_hash_keys) = if let Some(redis_client) = &self.redis_client
+        {
             info!("📋 Fetching existing Redis keys...");
             let start = std::time::Instant::now();
-            let keys = redis_client.get_host_bucket_keys()?;
+            let keys_from_sets = redis_client.get_host_bucket_keys()?;
+            let hash_keys = redis_client.get_host_bucket_hash_keys()?;
             info!(
-                "✅ Found {} existing keys in Redis (took {:.2}s)",
-                keys.len(),
+                "✅ Found {} set-tracked keys and {} hash keys in Redis (took {:.2}s)",
+                keys_from_sets.len(),
+                hash_keys.len(),
                 start.elapsed().as_secs_f64()
             );
-            keys
+            (keys_from_sets, hash_keys)
         } else {
             info!("📡 No Redis client - will add all files");
-            HashSet::new()
+            (HashSet::new(), HashSet::new())
         };
 
         // Step 2: Scan filesystem for all parquet files
@@ -479,12 +506,19 @@ impl BucketInfoStore {
             info!("🗑️  Cleaning up stale Redis entries...");
             let mut removed = 0;
 
-            for key in redis_keys.difference(&fs_keys) {
+            for key in redis_keys_from_sets.difference(&fs_keys) {
                 if let Some((index, bucket_id)) = self.parse_bucket_key(key) {
                     if redis_client.bucket_exists(&index, &bucket_id)? {
                         redis_client.remove_bucket_file(&index, &bucket_id)?;
                         removed += 1;
                     }
+                }
+            }
+
+            for key in redis_hash_keys.difference(&fs_keys) {
+                if redis_client.exists(key)? {
+                    redis_client.delete_bucket_metadata(key)?;
+                    removed += 1;
                 }
             }
 
@@ -573,16 +607,24 @@ impl BucketInfoStore {
 /// Run the initial bucket info synchronization task
 pub async fn run_initial_sync(config: CompactorConfig, running: Arc<AtomicBool>) -> Result<()> {
     info!("🚀 Starting initial bucket sync task...");
+    let start = Instant::now();
 
     // Don't spin a new loop - just run the sync once and exit
     let mut store = BucketInfoStore::new(config.clone(), running.clone())?;
 
     match store.sync_all().await {
         Ok(_) => {
-            info!("🎉 Initial sync completed successfully!");
+            info!(
+                "🎉 Initial sync completed successfully in {:.2}s!",
+                start.elapsed().as_secs_f64()
+            );
         }
         Err(e) => {
-            warn!("Initial sync encountered errors (non-blocking): {}", e);
+            warn!(
+                "Initial sync encountered errors (non-blocking) after {:.2}s: {}",
+                start.elapsed().as_secs_f64(),
+                e
+            );
             // Don't log as error since this is startup and we don't want to halt startup
         }
     }

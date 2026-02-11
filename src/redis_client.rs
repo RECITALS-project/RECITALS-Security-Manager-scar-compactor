@@ -1,5 +1,6 @@
 use anyhow::Result;
 use chrono::Utc;
+use redis::cmd;
 use redis::{Client, Commands, Connection};
 use std::collections::{HashMap, HashSet};
 use tracing::{debug, warn};
@@ -137,6 +138,36 @@ impl RedisClient {
         }
 
         Ok(bucket_keys)
+    }
+
+    /// Get all bucket hash keys for the host using SCAN on buckets:<host_id>:*
+    /// This includes keys that may be orphaned from index/bucket_ids sets.
+    pub fn get_host_bucket_hash_keys(&self) -> Result<HashSet<String>> {
+        let mut conn = self.get_connection()?;
+        let mut cursor: u64 = 0;
+        let mut keys = HashSet::new();
+        let pattern = format!("buckets:{}:*", self.host_id);
+
+        loop {
+            let (next_cursor, batch): (u64, Vec<String>) = cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(1000)
+                .query(&mut conn)?;
+
+            for key in batch {
+                keys.insert(key);
+            }
+
+            if next_cursor == 0 {
+                break;
+            }
+            cursor = next_cursor;
+        }
+
+        Ok(keys)
     }
 
     pub fn get_bucket_files(&self, index: &str, only_new: bool) -> Result<Vec<String>> {
@@ -422,13 +453,13 @@ impl RedisClient {
 
         // Extract index and bucket_id from the key
         let parts: Vec<&str> = redis_key.split(':').collect();
-        if parts.len() != 4 || parts[0] != "buckets" {
+        if parts.len() < 4 || parts[0] != "buckets" {
             return Err(anyhow::anyhow!("Invalid Redis key format: {}", redis_key));
         }
 
         let host_id = parts[1];
         let index = parts[2];
-        let bucket_id = parts[3];
+        let bucket_id = parts[3..].join(":");
 
         // Verify this matches our host_id
         if host_id != self.host_id {
@@ -441,11 +472,11 @@ impl RedisClient {
 
         // Remove from bucket_ids set
         let bucket_ids_key = self.build_bucket_ids_key(index);
-        let _: () = conn.srem(&bucket_ids_key, bucket_id)?;
+        let _: () = conn.srem(&bucket_ids_key, &bucket_id)?;
 
         // Remove from new buckets set if present
         let new_buckets_key = self.build_buckets_new_key(index);
-        let _: () = conn.srem(&new_buckets_key, bucket_id)?;
+        let _: () = conn.srem(&new_buckets_key, &bucket_id)?;
 
         // Delete the bucket metadata
         let deleted_count: i32 = conn.del(redis_key)?;
@@ -454,7 +485,7 @@ impl RedisClient {
         }
 
         // Delete cached schema if present
-        let schema_key = self.build_schema_key(index, bucket_id);
+        let schema_key = self.build_schema_key(index, &bucket_id);
         let _: () = conn.del(&schema_key)?;
 
         // Update index metadata
