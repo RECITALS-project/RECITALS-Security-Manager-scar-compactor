@@ -1,7 +1,7 @@
-stages:          
+stages:
+  - build
   - test
   - security
-  - build
   - deploy
 
 variables:
