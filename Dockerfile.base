@@ -1,13 +1,21 @@
 # Build stage
 FROM rust:1.91
 
-# Install git
-RUN apt-get update && apt-get install -y git
-# Install jemalloc
-RUN apt-get install -y libjemalloc-dev
+# Define runtime dependencies
+ARG DEPS="git libjemalloc-dev"
+# Update packages and install dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends $DEPS && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /usr/src/app
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
 # Build the application
 RUN cargo build --release --features jemalloc
+
+# Add non-root user and group
+RUN groupadd -g 10001 appgroup && useradd -u 10001 -g appgroup -s /usr/sbin/nologin appuser
+
+# Set proper permissions
+RUN chown -R appuser:appgroup /usr/src/app
+USER appuser

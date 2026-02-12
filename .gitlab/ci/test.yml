@@ -1,0 +1,14 @@
+test:
+  stage: test
+  needs:
+    - build
+  image: dregistry.pdmfc.com/rust:1.91
+  script:
+    - |
+      set -e
+      cd $CI_PROJECT_DIR
+      cargo test --all
+  tags:
+    - itrust6g-docker 
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "master"'

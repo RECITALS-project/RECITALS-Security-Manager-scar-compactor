@@ -1,0 +1,54 @@
+.security-job-template:
+  stage: security
+  tags:
+    - itrust6g-docker
+  artifacts:
+    when: always
+    expire_in: 1 week
+
+.semgrep-template:
+  extends: .security-job-template
+  image: $PUB_REGISTRY_URL/pdm/ci-security:semgrep
+  script:
+    - $SCAN_SCRIPT "$CI_PROJECT_DIR"
+  artifacts:
+    reports:
+      sast: $REPORT_FILE
+    paths:
+      - $REPORT_FILE
+
+.dependency-scan-template:
+  extends: .security-job-template
+  script:
+    - $SCAN_SCRIPT "$CI_PROJECT_DIR"
+  artifacts:
+    reports:
+      sast: $REPORT_FILE
+    paths:
+      - $REPORT_FILE
+
+sql-injection-scan:
+  extends: .semgrep-template
+  variables:
+    SCAN_SCRIPT: check_sqli_code.sh
+    REPORT_FILE: sqli_semgrep_$CI_JOB_ID.json
+
+web-api-scan:
+  extends: .semgrep-template
+  variables:
+    SCAN_SCRIPT: scan_web_api.sh
+    REPORT_FILE: web_api_semgrep_$CI_JOB_ID.json
+
+cargo-dependency-vulnerability-scan:
+  extends: .dependency-scan-template
+  image: $PUB_REGISTRY_URL/pdm/ci-security:cargo-audit
+  variables:
+    SCAN_SCRIPT: scan_deps_cargo.sh
+    REPORT_FILE: deps_cargo_audit_$CI_JOB_ID.json
+
+trivy-dependency-vulnerability-scan:
+  extends: .dependency-scan-template
+  image: $PUB_REGISTRY_URL/pdm/ci-security:trivy
+  variables:
+    SCAN_SCRIPT: scan_deps_trivy.sh
+    REPORT_FILE: deps_trivy_$CI_JOB_ID.json
