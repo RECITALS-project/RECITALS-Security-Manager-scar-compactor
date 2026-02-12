@@ -1,0 +1,48 @@
+# Template for Kubernetes deployments with annotation tracking
+.deploy_template: &deploy_template
+  stage: deploy
+  needs:
+    - test
+    - build
+  image: $PUB_REGISTRY_URL/pdm/kubectl-with-bash:1.33.1
+  before_script:
+    - mkdir -p /tmp
+    - echo "$KUBECONFIG_DATA" | base64 -d > /tmp/kubeconfig
+    - chmod 600 /tmp/kubeconfig
+    - export KUBECONFIG=/tmp/kubeconfig
+  script:
+    - |
+      set -e
+      echo "Deploying to Kubernetes"
+      VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+      echo "Using version: $VERSION"
+      TIMESTAMP=$(date +%s)
+      CHANGE_CAUSE="version:${VERSION}; branch:${CI_COMMIT_REF_NAME}; user:${GITLAB_USER_LOGIN:-unknown}; commit:${CI_COMMIT_SHORT_SHA}; timestamp:${TIMESTAMP}"
+      HASH=$(echo $RANDOM | md5sum | cut -c1-8)
+      echo "Change cause: $CHANGE_CAUSE; Hash: $HASH"
+      echo "Applying Kubernetes manifests..."
+      kubectl apply -f ${MANIFEST_FILE}
+      # Annotate the deployment metadata - this is what rollout history reads
+      echo "Patching PodTemplate annotations: change-cause: $CHANGE_CAUSE, timestamp: $TIMESTAMP, hash: $HASH"
+      DEPLOYMENT_JSON='[{"op":"add","path":"/spec/template/metadata/annotations","value":{"ci-change-cause":"'${CHANGE_CAUSE}'","ci-timestamp":"'${TIMESTAMP}'","ci-hash":"'${HASH}'"}}]'
+      kubectl patch daemonset ${DAEMONSET_NAME} -n it6g --type=json -p="$DEPLOYMENT_JSON"
+      kubectl rollout status daemonset/${DAEMONSET_NAME} -n it6g --timeout=300s
+      echo "✅ Done"
+  tags:
+    - k8s-it6g-gitlab-runner
+
+deploy_dev:
+  <<: *deploy_template
+  variables:
+    MANIFEST_FILE: "k8s/scar-compactor-dev.yaml"
+    DAEMONSET_NAME: "scar-compactor-dev"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+
+deploy_master:
+  <<: *deploy_template
+  variables:
+    MANIFEST_FILE: "k8s/scar-compactor.yaml"
+    DAEMONSET_NAME: "scar-compactor"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'

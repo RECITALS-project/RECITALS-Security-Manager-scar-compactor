@@ -1,0 +1,27 @@
+build:
+  stage: build
+  image: docker:29-cli
+  services:
+    - name: docker:29-dind
+      alias: docker
+      command: ["--tls=false"]
+  before_script:
+    - echo "$CI_JOB_TOKEN" | docker login $CI_REGISTRY -u gitlab-ci-token --password-stdin
+  script:
+    - set -e  # Stop on error
+    - VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+    - echo "Checking if base image $BASE_IMAGE exists..."
+    - docker pull "$BASE_IMAGE" || true
+    - | 
+      if ! docker manifest inspect "$BASE_IMAGE" > /dev/null 2>&1; then
+        echo "❌ Image not found, building..."
+        docker build -t "$BASE_IMAGE" -f $CI_PROJECT_DIR/Dockerfile.base $CI_PROJECT_DIR
+        docker push "$BASE_IMAGE"
+      fi
+    # Build the main image which uses pdm_scar:base as its FROM image
+    - docker build -t "$IMAGE_NAME" -f $CI_PROJECT_DIR/Dockerfile $CI_PROJECT_DIR
+    - docker push "$IMAGE_NAME"
+  tags:
+    - itrust6g-docker
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "master"'
