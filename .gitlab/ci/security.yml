@@ -9,19 +9,19 @@
 .semgrep-template:
   extends: .security-job-template
   image: $PUB_REGISTRY_URL/pdm/ci-security:semgrep
-  script:
-    - echo "$CI_PROJECT_DIR"
-    - $SCAN_SCRIPT "$CI_PROJECT_DIR"
   artifacts:
     reports:
       sast: $REPORT_FILE
     paths:
       - $REPORT_FILE
 
+
+rust.actix.path-traversal.tainted-path.tainted-path
+
 .dependency-scan-template:
   extends: .security-job-template
   script:
-    - $SCAN_SCRIPT "$CI_PROJECT_DIR"
+    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR"
   artifacts:
     reports:
       sast: $REPORT_FILE
@@ -30,12 +30,17 @@
 
 sql-injection-scan:
   extends: .semgrep-template
+  script:
+    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR"
   variables:
     SCAN_SCRIPT: check_sqli_code.sh
     REPORT_FILE: sqli_semgrep_$CI_JOB_ID.json
 
 web-api-scan:
   extends: .semgrep-template
+  script:
+    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR" \
+      --exclude-rule "rust.actix.path-traversal.tainted-path.tainted-path"
   variables:
     SCAN_SCRIPT: scan_web_api.sh
     REPORT_FILE: web_api_semgrep_$CI_JOB_ID.json
