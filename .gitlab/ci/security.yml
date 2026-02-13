@@ -15,9 +15,6 @@
     paths:
       - $REPORT_FILE
 
-
-rust.actix.path-traversal.tainted-path.tainted-path
-
 .dependency-scan-template:
   extends: .security-job-template
   script:
