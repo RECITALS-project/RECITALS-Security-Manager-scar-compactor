@@ -10,6 +10,7 @@
   extends: .security-job-template
   image: $PUB_REGISTRY_URL/pdm/ci-security:semgrep
   script:
+    - echo "$CI_PROJECT_DIR"
     - $SCAN_SCRIPT "$CI_PROJECT_DIR"
   artifacts:
     reports:
