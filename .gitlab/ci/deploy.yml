@@ -26,7 +26,7 @@
       echo "Patching PodTemplate annotations: change-cause: $CHANGE_CAUSE, timestamp: $TIMESTAMP, hash: $HASH"
       DEPLOYMENT_JSON='[{"op":"add","path":"/spec/template/metadata/annotations","value":{"ci-change-cause":"'${CHANGE_CAUSE}'","ci-timestamp":"'${TIMESTAMP}'","ci-hash":"'${HASH}'"}}]'
       kubectl patch daemonset ${DAEMONSET_NAME} -n it6g --type=json -p="$DEPLOYMENT_JSON"
-      kubectl rollout status daemonset/${DAEMONSET_NAME} -n it6g --timeout=300s
+      kubectl rollout status daemonset/${DAEMONSET_NAME} -n it6g --timeout=600s
       echo "✅ Done"
   tags:
     - k8s-it6g-gitlab-runner
