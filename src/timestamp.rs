@@ -37,14 +37,15 @@ pub fn smart_strptime(timestamp_str: &str, format: Option<&str>) -> Result<DateT
     }
 }
 
-pub fn extract_timestamp(filename: &str) -> Result<DateTime<Utc>> {
-    let file_stem = Path::new(filename)
+// Files are already validated by the caller.
+pub fn extract_timestamp(validated_file: &str) -> Result<DateTime<Utc>> {
+    let file_stem = Path::new(validated_file)
         .file_stem()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| anyhow::anyhow!("Invalid filename: {}", filename))?;
+        .ok_or_else(|| anyhow::anyhow!("Invalid filename: {}", validated_file))?;
     
     let timestamp_part = file_stem.split('-').next()
-        .ok_or_else(|| anyhow::anyhow!("No timestamp found in filename: {}", filename))?;
+        .ok_or_else(|| anyhow::anyhow!("No timestamp found in filename: {}", validated_file))?;
     
     // Parse YYYYMMDDHHMMSS format
     if timestamp_part.len() == 14 {
@@ -57,11 +58,11 @@ pub fn extract_timestamp(filename: &str) -> Result<DateTime<Utc>> {
         
         let naive_dt = NaiveDate::from_ymd_opt(year, month, day)
             .and_then(|d| d.and_hms_opt(hour, minute, second))
-            .ok_or_else(|| anyhow::anyhow!("Invalid date/time in filename: {}", filename))?;
+            .ok_or_else(|| anyhow::anyhow!("Invalid date/time in filename: {}", validated_file))?;
         
         Ok(DateTime::from_naive_utc_and_offset(naive_dt, Utc))
     } else {
-        Err(anyhow::anyhow!("Invalid timestamp format in filename: {}", filename))
+        Err(anyhow::anyhow!("Invalid timestamp format in filename: {}", validated_file))
     }
 }
 
