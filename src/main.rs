@@ -236,16 +236,18 @@ async fn main() -> Result<()> {
     // Create the compactor (no Mutex needed; internal atomic lock coordinates tasks)
     let compactor = Arc::new(FileCompactor::new(config.clone(), running.clone())?);
 
-    // First run the initial sync task (only if Redis is configured and startup sync is enabled)
-    // This ensures Redis is properly populated before any background tasks start
+    // Run initial sync task in background (if enabled) - don't block HTTP startup
     if config.redis_url.is_some() && config.enable_startup_sync {
-        info!("🔄 Starting initial sync task...");
+        info!("🔄 Starting initial sync task in background...");
         let config_clone = config.clone();
         let running_clone = running.clone();
-        if let Err(e) = run_initial_sync(config_clone, running_clone).await {
-            tracing::error!("Initial sync task failed: {}", e);
-        }
-        info!("✅ Initial sync completed, starting background tasks...");
+        tokio::spawn(async move {
+            if let Err(e) = run_initial_sync(config_clone, running_clone).await {
+                tracing::error!("Background initial sync task failed: {}", e);
+            } else {
+                tracing::info!("✅ Background initial sync completed.");
+            }
+        });
     }
 
     // Create and start the memory monitor
