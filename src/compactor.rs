@@ -364,21 +364,10 @@ impl FileCompactor {
         let file_path_str = file_path.to_string();
         let bucket_store_str = bucket_store.to_string_lossy().to_string();
 
-        #[allow(clippy::manual_strip)]
         let normalized_file_path = if file_path_str.starts_with("./")
             && (bucket_store_str.starts_with("./") || bucket_store_str == ".")
         {
-            let stripped = &file_path[2..];
-            if bucket_store_str.starts_with("./") {
-                let prefix_to_strip = &bucket_store_str[1..];
-                if stripped.starts_with(prefix_to_strip) {
-                    &stripped[prefix_to_strip.len()..]
-                } else {
-                    stripped
-                }
-            } else {
-                stripped
-            }
+            &file_path[2..]
         } else {
             file_path
         };
