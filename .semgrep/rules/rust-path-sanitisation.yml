@@ -1,0 +1,18 @@
+rules:
+  - id: rust-custom-path-sanitiser
+    languages: [rust]
+    mode: taint
+    message: Unvalidated file path used in file operation
+    severity: INFO
+
+    pattern-sources:
+      - pattern: $X
+    
+    pattern-sanitizers:
+      - pattern: self.validate_file_in_bucket($X)
+        by-side-effect: true
+    
+    pattern-sinks:
+      - pattern: std::fs::rename($X, ...)
+      - pattern: Path::new($X).exists()
+      - pattern: std::fs::read_to_string($X)
