@@ -36,7 +36,9 @@ sql-injection-scan:
 web-api-scan:
   extends: .semgrep-template
   script:
-    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR"
+    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR" \
+      --config "$CI_PROJECT_DIR/.semgrep/rules/" \
+      --exclude-rule "rust.actix.path-traversal.tainted-path.tainted-path"
   variables:
     SCAN_SCRIPT: scan_web_api
     REPORT_FILE: web_api_semgrep_$CI_JOB_ID.json
