@@ -361,18 +361,10 @@ impl FileCompactor {
 
         let bucket_canon = std::fs::canonicalize(bucket_store)?;
 
-        let file_path_str = file_path.to_string();
-        let bucket_store_str = bucket_store.to_string_lossy().to_string();
-
-        let normalized_file_path = if file_path_str.starts_with("./")
-            && (bucket_store_str.starts_with("./") || bucket_store_str == ".")
-        {
-            &file_path[2..]
-        } else {
-            file_path
-        };
-
-        let candidate = bucket_canon.join(normalized_file_path);
+        debug!("validate_file_in_bucket: bucket_store={}, file_path={}", bucket_store.display(), file_path);
+        
+        let candidate = bucket_canon.join(file_path);
+        debug!("validate_file_in_bucket: candidate={}", candidate.display());
 
         let candidate_canon = std::fs::canonicalize(&candidate)?;
 
