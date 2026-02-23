@@ -138,7 +138,8 @@ impl BucketInfoStore {
         // Remove stale Redis keys
         if let Some(redis_client) = &self.redis_client {
             let proc_start_time = Instant::now();
-            let stale_keys_from_sets: HashSet<_> = redis_keys_from_sets.difference(&fs_keys).collect();
+            let stale_keys_from_sets: HashSet<_> =
+                redis_keys_from_sets.difference(&fs_keys).collect();
             let orphan_hash_keys: HashSet<_> = redis_hash_keys.difference(&fs_keys).collect();
 
             // 1) Remove keys tracked by set metadata but missing on filesystem

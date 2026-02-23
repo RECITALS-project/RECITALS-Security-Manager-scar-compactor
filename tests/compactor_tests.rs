@@ -1,6 +1,7 @@
 use compactor::compactor::human_bytes;
 use compactor::{CompactorConfig, FileCompactor};
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -273,5 +274,160 @@ mod tests {
         let index = compactor.extract_index_from_path(file_path);
 
         assert_eq!(index, Some("_audit".to_string()));
+    }
+
+    #[test]
+    fn test_validate_file_in_bucket_with_dot_prefix_duplication() {
+        let temp_dir = tempdir().unwrap();
+        let bucket_store = temp_dir.path().to_path_buf();
+        
+        let index_dir = bucket_store.join("data").join("my_index").join("buckets");
+        fs::create_dir_all(&index_dir).unwrap();
+        
+        let test_file = index_dir.join("20251216142426-20251216145426_0.parquet");
+        fs::write(&test_file, b"test parquet content").unwrap();
+
+        let current_dir = std::env::current_dir().unwrap();
+        let rel_bucket_store = bucket_store.strip_prefix(current_dir).unwrap_or(bucket_store.as_path());
+        let mut config = create_test_config();
+        config.bucket_store = Some(PathBuf::from(rel_bucket_store));
+        
+        let running = Arc::new(AtomicBool::new(true));
+        let compactor = FileCompactor::new(config, running).unwrap();
+
+        // Case: file_path has "./" prefix when bucket_store also has "./"
+        let file_path = "./data/my_index/buckets/20251216142426-20251216145426_0.parquet";
+        let result = compactor.validate_file_in_bucket(file_path);
+        assert!(result.is_ok(), "Should resolve ./data/ duplication: {:?}", result);
+        // Canonicalize to handle macOS symlinks (/var/folders vs /private/var/folders)
+        assert_eq!(std::fs::canonicalize(result.unwrap()).unwrap(), std::fs::canonicalize(&test_file).unwrap());
+    }
+
+    #[test]
+    fn test_validate_file_in_bucket_without_leading_dot() {
+        let temp_dir = tempdir().unwrap();
+        let bucket_store = temp_dir.path().to_path_buf();
+        
+        let index_dir = bucket_store.join("data").join("my_index").join("buckets");
+        fs::create_dir_all(&index_dir).unwrap();
+        
+        let test_file = index_dir.join("20251216142426-20251216145426_0.parquet");
+        fs::write(&test_file, b"test parquet content").unwrap();
+
+        let current_dir = std::env::current_dir().unwrap();
+        let rel_bucket_store = bucket_store.strip_prefix(current_dir).unwrap_or(bucket_store.as_path());
+        let mut config = create_test_config();
+        config.bucket_store = Some(PathBuf::from(rel_bucket_store));
+        
+        let running = Arc::new(AtomicBool::new(true));
+        let compactor = FileCompactor::new(config, running).unwrap();
+
+        // Case: file_path without ./ prefix
+        let file_path = "data/my_index/buckets/20251216142426-20251216145426_0.parquet";
+        let result = compactor.validate_file_in_bucket(file_path);
+        assert!(result.is_ok(), "Should resolve without dot prefix: {:?}", result);
+        assert_eq!(std::fs::canonicalize(result.unwrap()).unwrap(), std::fs::canonicalize(&test_file).unwrap());
+    }
+
+    #[test]
+    fn test_validate_file_in_bucket_absolute_paths() {
+        let temp_dir = tempdir().unwrap();
+        let bucket_store = temp_dir.path().to_path_buf();
+        
+        let index_dir = bucket_store.join("data").join("my_index").join("buckets");
+        fs::create_dir_all(&index_dir).unwrap();
+        
+        let test_file = index_dir.join("20251216142426-20251216145426_0.parquet");
+        fs::write(&test_file, b"test parquet content").unwrap();
+
+        let current_dir = std::env::current_dir().unwrap();
+        let rel_bucket_store = bucket_store.strip_prefix(current_dir).unwrap_or(bucket_store.as_path());
+        let mut config = create_test_config();
+        config.bucket_store = Some(PathBuf::from(rel_bucket_store));
+        
+        let running = Arc::new(AtomicBool::new(true));
+        let compactor = FileCompactor::new(config, running).unwrap();
+
+        // Case: Absolute file path
+        let absolute_file_path = bucket_store.join("data/my_index/buckets/20251216142426-20251216145426_0.parquet");
+        let result = compactor.validate_file_in_bucket(absolute_file_path.to_str().unwrap());
+        assert!(result.is_ok(), "Should resolve absolute path: {:?}", result);
+        assert_eq!(std::fs::canonicalize(result.unwrap()).unwrap(), std::fs::canonicalize(&test_file).unwrap());
+    }
+
+    #[test]
+    fn test_validate_file_in_bucket_different_prefix_should_fail() {
+        let temp_dir = tempdir().unwrap();
+        let bucket_store = temp_dir.path().to_path_buf();
+        
+        let index_dir = bucket_store.join("data").join("my_index").join("buckets");
+        fs::create_dir_all(&index_dir).unwrap();
+        
+        let test_file = index_dir.join("20251216142426-20251216145426_0.parquet");
+        fs::write(&test_file, b"test parquet content").unwrap();
+
+        let mut config = create_test_config();
+        config.bucket_store = Some(PathBuf::from("/completely/different/path"));
+        
+        let running = Arc::new(AtomicBool::new(true));
+        let compactor = FileCompactor::new(config, running).unwrap();
+
+        // Case: Different prefix should fail
+        let file_path = "./data/my_index/buckets/20251216142426-20251216145426_0.parquet";
+        let result = compactor.validate_file_in_bucket(file_path);
+        assert!(result.is_err(), "Should fail with mismatched paths");
+    }
+
+    #[test]
+    fn test_validate_file_in_bucket_mismatched_prefix_should_fail() {
+        let temp_dir = tempdir().unwrap();
+        let bucket_store = temp_dir.path().to_path_buf();
+        
+        let index_dir = bucket_store.join("data").join("my_index").join("buckets");
+        fs::create_dir_all(&index_dir).unwrap();
+        
+        let test_file = index_dir.join("20251216142426-20251216145426_0.parquet");
+        fs::write(&test_file, b"test parquet content").unwrap();
+
+        let current_dir = std::env::current_dir().unwrap();
+        let rel_bucket_store = bucket_store.strip_prefix(current_dir).unwrap_or(bucket_store.as_path());
+        
+        let mut config = create_test_config();
+        // bucket_store = "./other" but file_path = "./data/..." - mismatch
+        let other_prefix = format!("./other_{}", rel_bucket_store.to_string_lossy().split('/').last().unwrap_or("dir"));
+        config.bucket_store = Some(PathBuf::from(other_prefix));
+        
+        let running = Arc::new(AtomicBool::new(true));
+        let compactor = FileCompactor::new(config, running).unwrap();
+
+        let file_path = "./data/my_index/buckets/20251216142426-20251216145426_0.parquet";
+        let result = compactor.validate_file_in_bucket(file_path);
+        assert!(result.is_err(), "Should fail when prefix doesn't match actual bucket_store");
+    }
+
+    #[test]
+    fn test_validate_file_in_bucket_complex_nested_index() {
+        let temp_dir = tempdir().unwrap();
+        let bucket_store = temp_dir.path().to_path_buf();
+        
+        let index_dir = bucket_store.join("data").join("it6_k8s_connection").join("buckets");
+        fs::create_dir_all(&index_dir).unwrap();
+        
+        let test_file = index_dir.join("20260217114106-20260217121106_7.parquet");
+        fs::write(&test_file, b"test parquet content").unwrap();
+
+        let current_dir = std::env::current_dir().unwrap();
+        let rel_bucket_store = bucket_store.strip_prefix(current_dir).unwrap_or(bucket_store.as_path());
+        let mut config = create_test_config();
+        config.bucket_store = Some(PathBuf::from(rel_bucket_store));
+        
+        let running = Arc::new(AtomicBool::new(true));
+        let compactor = FileCompactor::new(config, running).unwrap();
+
+        // Real-world k8s-like path
+        let file_path = "data/it6_k8s_connection/buckets/20260217114106-20260217121106_7.parquet";
+        let result = compactor.validate_file_in_bucket(file_path);
+        assert!(result.is_ok(), "Should resolve complex nested index: {:?}", result);
+        assert_eq!(std::fs::canonicalize(result.unwrap()).unwrap(), std::fs::canonicalize(&test_file).unwrap());
     }
 }

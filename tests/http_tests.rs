@@ -4,7 +4,9 @@ use axum::{
     Router,
 };
 use axum_test::TestServer;
-use compactor::{AppState, health_handler, index_handler, ready_handler, memory_handler, compact_handler};
+use compactor::{
+    compact_handler, health_handler, index_handler, memory_handler, ready_handler, AppState,
+};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
@@ -21,8 +23,7 @@ mock! {
 #[tokio::test]
 async fn test_health_endpoint() {
     // Create a test server with the health handler
-    let app = Router::new()
-        .route("/health", get(health_handler));
+    let app = Router::new().route("/health", get(health_handler));
 
     let server = TestServer::new(app).unwrap();
 
@@ -40,8 +41,7 @@ async fn test_health_endpoint() {
 #[tokio::test]
 async fn test_memory_endpoint() {
     // Create a test server with the memory handler
-    let app = Router::new()
-        .route("/memory", get(memory_handler));
+    let app = Router::new().route("/memory", get(memory_handler));
 
     let server = TestServer::new(app).unwrap();
 
@@ -63,7 +63,9 @@ async fn test_memory_endpoint() {
 #[tokio::test]
 async fn test_ready_endpoint_redis_connected() {
     let mut mock_redis = MockRedisOpsImpl::new();
-    mock_redis.expect_ping().returning(|| Ok("PONG".to_string()));
+    mock_redis
+        .expect_ping()
+        .returning(|| Ok("PONG".to_string()));
 
     let app = Router::new()
         .route("/ready", get(ready_handler))

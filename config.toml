@@ -10,10 +10,10 @@ enable_startup_sync = true
 # When will the total compaction work, as a cron pattern with 
 # [seconds, ]minutes, hours, days, months and dows, in UTC.
 # If seconds are not present, they will be added as zero (0)
-compaction_cron_pattern = "0/5 * * * *"
+compaction_cron_pattern = "0/15 * * * *"
 
 # How often to check for new files to compact (5min, 10s, 1h, etc.)
-short_compaction_interval = "10min"
+short_compaction_interval = "5min"
 
 # Skip files larger than this threshold (they're already "compacted")
 compaction_threshold = "1GB"

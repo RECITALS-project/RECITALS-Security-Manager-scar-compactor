@@ -15,9 +15,9 @@ use crate::parquet_utils::{
     ParquetFileInfo,
 };
 use crate::redis_client::{LocalFileScanner, RedisClient};
+use crate::rwlock::{writer_try_lock, writer_unlock, LockOutcome};
 use crate::timestamp::{extract_timestamp, format_date_key};
 use crate::utils::sleep_chunks;
-use crate::rwlock::{writer_try_lock, writer_unlock, LockOutcome};
 
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
@@ -95,7 +95,10 @@ impl FileCompactor {
                 debug!("Next compaction at {}, sleeping for {:?}", next, sleep);
                 sleep_chunks(sleep, &self.running, None).await;
             } else if next_sleep != no_sleep {
-                debug!("Next compaction in {:?} due to previous block by other compaction", next_sleep);
+                debug!(
+                    "Next compaction in {:?} due to previous block by other compaction",
+                    next_sleep
+                );
                 sleep_chunks(next_sleep, &self.running, None).await;
             }
             debug!("Starting compaction check...");
@@ -115,10 +118,7 @@ impl FileCompactor {
 
                 match result {
                     Ok(_) => {
-                        debug!(
-                            "Compaction check complete in {:?}",
-                            start_time.elapsed()
-                        );
+                        debug!("Compaction check complete in {:?}", start_time.elapsed());
                     }
                     Err(e) => {
                         warn!("Compaction failed in {:?}: {}", start_time.elapsed(), e);
@@ -154,7 +154,10 @@ impl FileCompactor {
                 Ok(_) => {
                     let duration = start_time.elapsed();
                     info!("Manual compaction completed successfully in {:?}", duration);
-                    Ok(format!("Compaction completed successfully in {:?}", duration))
+                    Ok(format!(
+                        "Compaction completed successfully in {:?}",
+                        duration
+                    ))
                 }
                 Err(e) => {
                     let duration = start_time.elapsed();
@@ -231,7 +234,12 @@ impl FileCompactor {
         }
 
         let indexes = self.get_indexes(only_new)?;
-        debug!("Found {} {}indexes to process: {:?}", indexes.len(), if only_new { "new " } else { "" }, indexes);
+        debug!(
+            "Found {} {}indexes to process: {:?}",
+            indexes.len(),
+            if only_new { "new " } else { "" },
+            indexes
+        );
 
         let mut conn = if let Some(client) = &self.redis_client {
             Some(client.get_connection()?)
@@ -245,18 +253,27 @@ impl FileCompactor {
             }
         };
         for index in indexes {
-            self.compact_index_files(only_new, conn.as_mut(), index.as_str()).await?;
+            self.compact_index_files(only_new, conn.as_mut(), index.as_str())
+                .await?;
         }
         if let Some(client) = &self.redis_client {
             let mut attempts = 0;
             let max_attempts = 3;
-            while attempts < max_attempts && !only_new && client.count_indexes_for_later_compaction()? > 0 {
+            while attempts < max_attempts
+                && !only_new
+                && client.count_indexes_for_later_compaction()? > 0
+            {
                 // sleep some seconds
-                debug!("Sleeping 15 seconds before processing re-queued indexes [attempt={}/{}]", attempts+1, max_attempts);
+                debug!(
+                    "Sleeping 15 seconds before processing re-queued indexes [attempt={}/{}]",
+                    attempts + 1,
+                    max_attempts
+                );
                 sleep_chunks(Duration::from_secs(15), &self.running, None).await;
                 while let Some(index) = client.pop_index_for_later_compaction()? {
                     debug!("Processing re-queued index {} for compaction", index);
-                    self.compact_index_files(only_new, conn.as_mut(), index.as_str()).await?;
+                    self.compact_index_files(only_new, conn.as_mut(), index.as_str())
+                        .await?;
                 }
                 attempts += 1;
             }
@@ -264,39 +281,66 @@ impl FileCompactor {
         Ok(())
     }
 
-    async fn compact_index_files(&self, only_new: bool, conn: Option<&mut redis::Connection>, index: &str) -> Result<(), anyhow::Error> {
+    async fn compact_index_files(
+        &self,
+        only_new: bool,
+        conn: Option<&mut redis::Connection>,
+        index: &str,
+    ) -> Result<(), anyhow::Error> {
         if !self.running.load(Ordering::Relaxed) {
             return Ok(());
         }
-        
+
         // If we have a connection, use the rwlock mechanism
         if let Some(conn) = conn {
-            Ok(match writer_try_lock(conn, index, 15_000, 180_000, Duration::from_secs(5), Duration::from_millis(100))? {
-                LockOutcome::Acquired { token } => {
-                    debug!("Acquired writer lock for index {}", index);
-                    let start_time = std::time::Instant::now();
-                    self.compact_files_in_index(index, only_new).await?;
-                    let elapsed = start_time.elapsed();
-                    debug!("{}ompaction for index {} completed in {:?}", if only_new { "New c" } else { "C" }, index, elapsed);
-                    writer_unlock(conn, index, &token)?;
-                }
-                LockOutcome::Skipped | LockOutcome::Deferred => {
-                    warn!("Skipping compaction for index {} - another writer is active or readers did not drain in time.", index);
-                    if ! only_new {
-                        debug!("Re-queuing index {} for later compaction", index);
-                        if let Err(e) = self.requeue_index_later(index) {
-                            warn!("Failed to requeue index {} for later compaction: {}", index, e);
+            Ok(
+                match writer_try_lock(
+                    conn,
+                    index,
+                    15_000,
+                    180_000,
+                    Duration::from_secs(5),
+                    Duration::from_millis(100),
+                )? {
+                    LockOutcome::Acquired { token } => {
+                        debug!("Acquired writer lock for index {}", index);
+                        let start_time = std::time::Instant::now();
+                        self.compact_files_in_index(index, only_new).await?;
+                        let elapsed = start_time.elapsed();
+                        debug!(
+                            "{}ompaction for index {} completed in {:?}",
+                            if only_new { "New c" } else { "C" },
+                            index,
+                            elapsed
+                        );
+                        writer_unlock(conn, index, &token)?;
+                    }
+                    LockOutcome::Skipped | LockOutcome::Deferred => {
+                        warn!("Skipping compaction for index {} - another writer is active or readers did not drain in time.", index);
+                        if !only_new {
+                            debug!("Re-queuing index {} for later compaction", index);
+                            if let Err(e) = self.requeue_index_later(index) {
+                                warn!(
+                                    "Failed to requeue index {} for later compaction: {}",
+                                    index, e
+                                );
+                            }
                         }
                     }
-                }
-            })
+                },
+            )
         } else {
             // Local-only mode: proceed without locking
             debug!("Local-only mode: compacting index {} without rwlock", index);
             let start_time = std::time::Instant::now();
             self.compact_files_in_index(index, only_new).await?;
             let elapsed = start_time.elapsed();
-            debug!("{}ompaction for index {} completed in {:?}", if only_new { "New c" } else { "C" }, index, elapsed);
+            debug!(
+                "{}ompaction for index {} completed in {:?}",
+                if only_new { "New c" } else { "C" },
+                index,
+                elapsed
+            );
             Ok(())
         }
     }
@@ -308,14 +352,38 @@ impl FileCompactor {
         Ok(())
     }
 
-    fn validate_file_in_bucket(&self, file_path: &str) -> Result<PathBuf> {
-        let bucket_store = self.config.bucket_store
+    pub fn validate_file_in_bucket(&self, file_path: &str) -> Result<PathBuf> {
+        let bucket_store = self
+            .config
+            .bucket_store
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Bucket store not configured"))?;
 
         let bucket_canon = std::fs::canonicalize(bucket_store)?;
 
-        let candidate = bucket_canon.join(file_path);
+        let file_path_str = file_path.to_string();
+        let bucket_store_str = bucket_store.to_string_lossy().to_string();
+
+        #[allow(clippy::manual_strip)]
+        let normalized_file_path = if file_path_str.starts_with("./")
+            && (bucket_store_str.starts_with("./") || bucket_store_str == ".")
+        {
+            let stripped = &file_path[2..];
+            if bucket_store_str.starts_with("./") {
+                let prefix_to_strip = &bucket_store_str[1..];
+                if stripped.starts_with(prefix_to_strip) {
+                    &stripped[prefix_to_strip.len()..]
+                } else {
+                    stripped
+                }
+            } else {
+                stripped
+            }
+        } else {
+            file_path
+        };
+
+        let candidate = bucket_canon.join(normalized_file_path);
 
         let candidate_canon = std::fs::canonicalize(&candidate)?;
 
@@ -325,16 +393,29 @@ impl FileCompactor {
 
         Ok(candidate_canon)
     }
-    
+
     async fn compact_files_in_index(&self, index: &str, only_new: bool) -> Result<()> {
-        info!("Checking for {}files to compact in {}...", if only_new { "new " } else { "" }, index);
+        info!(
+            "Checking for {}files to compact in {}...",
+            if only_new { "new " } else { "" },
+            index
+        );
         let parquet_files = self.get_bucket_files(index, only_new)?;
 
         // Print the number of files found
-        info!("Found {} {}files in index {}.", parquet_files.len(), if only_new { "new " } else { "" }, index);
+        info!(
+            "Found {} {}files in index {}.",
+            parquet_files.len(),
+            if only_new { "new " } else { "" },
+            index
+        );
 
         if parquet_files.is_empty() {
-            debug!("No {}files to compact in index {}.", if only_new { "new " } else { "" }, index);
+            debug!(
+                "No {}files to compact in index {}.",
+                if only_new { "new " } else { "" },
+                index
+            );
             return Ok(());
         }
 
@@ -390,7 +471,11 @@ impl FileCompactor {
                     date
                 );
                 // Print files being merged
-                info!("{}iles being merged: {}", if only_new { "New f" } else { "F" }, partition_files.join(", "));
+                info!(
+                    "{}iles being merged: {}",
+                    if only_new { "New f" } else { "F" },
+                    partition_files.join(", ")
+                );
 
                 match self
                     .launch_compaction_process(&partition_files, &date)
@@ -398,13 +483,22 @@ impl FileCompactor {
                 {
                     Ok(it) => it,
                     Err(err) => {
-                        warn!("Failed to compact {}files for {}:{} - {}.", if only_new { "new " } else { "" }, index, date, err);
+                        warn!(
+                            "Failed to compact {}files for {}:{} - {}.",
+                            if only_new { "new " } else { "" },
+                            index,
+                            date,
+                            err
+                        );
                         continue;
                     }
                 };
 
                 if !self.running.load(Ordering::Relaxed) {
-                    info!("Stopping {}compaction due to shutdown.", if only_new { "new " } else { "" });
+                    info!(
+                        "Stopping {}compaction due to shutdown.",
+                        if only_new { "new " } else { "" }
+                    );
                     return Ok(());
                 }
             }
@@ -565,8 +659,10 @@ impl FileCompactor {
         }
 
         // Create the compacted filename
-        let timestamps: Result<Vec<DateTime<Utc>>, _> =
-            validated_files.iter().map(|f| extract_timestamp(f)).collect();
+        let timestamps: Result<Vec<DateTime<Utc>>, _> = validated_files
+            .iter()
+            .map(|f| extract_timestamp(f))
+            .collect();
 
         let timestamps = timestamps?;
         let min_time = timestamps.iter().min().unwrap();
@@ -671,8 +767,15 @@ impl FileCompactor {
             if let Some(client) = &self.redis_client {
                 match crate::parquet_utils::read_parquet_schema_map(&compacted_filename) {
                     Ok(schema_map) => {
-                        if let Err(e) = client.cache_bucket_schema(&bucket_info.index, &bucket_info.bucket_id, &schema_map) {
-                            warn!("Failed to cache bucket schema for {}:{} - {}", &bucket_info.index, &bucket_info.bucket_id, e);
+                        if let Err(e) = client.cache_bucket_schema(
+                            &bucket_info.index,
+                            &bucket_info.bucket_id,
+                            &schema_map,
+                        ) {
+                            warn!(
+                                "Failed to cache bucket schema for {}:{} - {}",
+                                &bucket_info.index, &bucket_info.bucket_id, e
+                            );
                         }
                     }
                     Err(e) => {
@@ -695,7 +798,10 @@ impl FileCompactor {
                     // Ensure schema is removed via dedicated API when using Redis
                     if let Some(client) = &self.redis_client {
                         if let Err(e) = client.delete_bucket_schema(&index, &bucket_id) {
-                            warn!("Failed to delete bucket schema for {}:{} - {}", &index, &bucket_id, e);
+                            warn!(
+                                "Failed to delete bucket schema for {}:{} - {}",
+                                &index, &bucket_id, e
+                            );
                         }
                     }
                     self.remove_bucket_file(&index, &bucket_id)?;
@@ -778,13 +884,15 @@ impl FileCompactor {
                             return Some(first_component.as_os_str().to_string_lossy().to_string());
                         }
                     }
-                    
+
                     // Strategy 3: Handle absolute file path with relative bucket_store
                     if let Ok(cwd) = std::env::current_dir() {
                         let abs_bucket_path = cwd.join(stripped_bucket_path);
                         if let Ok(relative_path) = path.strip_prefix(&abs_bucket_path) {
-                             if let Some(first_component) = relative_path.components().next() {
-                                return Some(first_component.as_os_str().to_string_lossy().to_string());
+                            if let Some(first_component) = relative_path.components().next() {
+                                return Some(
+                                    first_component.as_os_str().to_string_lossy().to_string(),
+                                );
                             }
                         }
                     }
@@ -796,7 +904,10 @@ impl FileCompactor {
 
     pub fn get_indexes(&self, only_new: bool) -> Result<Vec<String>> {
         if let Some(client) = &self.redis_client {
-            info!("Fetching {}indexes from Redis...", if only_new { "new " } else { "" });
+            info!(
+                "Fetching {}indexes from Redis...",
+                if only_new { "new " } else { "" }
+            );
             let indexes = if only_new {
                 client.get_new_indexes()?
             } else {
@@ -869,7 +980,6 @@ impl FileCompactor {
         }
     }
 }
-
 
 fn bucket_id_from_filename(filepath: &String) -> Result<String, anyhow::Error> {
     let basename = Path::new(filepath)

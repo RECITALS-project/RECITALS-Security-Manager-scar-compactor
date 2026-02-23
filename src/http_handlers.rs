@@ -6,7 +6,7 @@ use axum::{
 };
 use redis::Commands;
 use serde::{Deserialize, Serialize};
-use std::{sync::{Arc, Mutex}};
+use std::sync::{Arc, Mutex};
 use sysinfo::System;
 use tracing::debug;
 use utoipa::ToSchema;
@@ -16,7 +16,6 @@ pub trait RedisOps: Send + Sync {
     fn lpush(&mut self, channel: &str, data: &[u8]) -> Result<i32, redis::RedisError>;
     fn ping(&mut self) -> Result<String, redis::RedisError>;
 }
-
 
 #[derive(Clone)]
 pub struct AppState {
@@ -114,7 +113,7 @@ pub async fn index_handler(
         ("metago-source", "source"),
         ("metago-sourcetype", "sourcetype"),
     ];
-    
+
     let selected_headers: Vec<(String, String)> = header_names
         .iter()
         .filter_map(|&(name, alias)| {
@@ -131,8 +130,7 @@ pub async fn index_handler(
     // Push data to Redis
     match state.redis_ops.lock() {
         Ok(mut redis_ops) => match redis_ops.lpush(redis_channel, &body) {
-            Ok(_) => {
-            }
+            Ok(_) => {}
             Err(e) => {
                 tracing::error!("Failed to publish data to Redis: {}", e);
                 let duration = (chrono::Utc::now() - start_time).num_milliseconds();
@@ -203,7 +201,8 @@ pub async fn health_handler() -> impl IntoResponse {
     let duration = chrono::Utc::now() - start_time;
     tracing::info!(
         "/health responded in {:?} - Compactor health check: Memory usage: {:.2} MB.",
-        duration, memory_mb
+        duration,
+        memory_mb
     );
     let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
 
@@ -245,7 +244,9 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
                     redis: Some("connected".to_string()),
                     error: None,
                     detail: None,
-                    host_id: Some(std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string())),
+                    host_id: Some(
+                        std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string()),
+                    ),
                 };
 
                 (StatusCode::OK, Json(response))
@@ -257,7 +258,9 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
                     redis: None,
                     error: Some("Redis ping failed".to_string()),
                     detail: Some(format!("{}", e)),
-                    host_id: Some(std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string())),
+                    host_id: Some(
+                        std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string()),
+                    ),
                 };
                 (StatusCode::SERVICE_UNAVAILABLE, Json(response))
             }
@@ -310,10 +313,7 @@ pub async fn memory_handler() -> impl IntoResponse {
     let mut memory_info = mem_info();
 
     let duration = chrono::Utc::now() - start_time;
-    tracing::info!(
-        "/memory responded in {:?} - Memory usage report",
-        duration
-    );
+    tracing::info!("/memory responded in {:?} - Memory usage report", duration);
     let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
     memory_info.insert("host_id".to_string(), host_id);
 
@@ -351,7 +351,10 @@ fn mem_info() -> std::collections::HashMap<String, String> {
                 })
                 .unwrap_or_else(|| {
                     let mut hm = std::collections::HashMap::new();
-                    hm.insert("error".to_string(), "Failed to get process memory info".to_string());
+                    hm.insert(
+                        "error".to_string(),
+                        "Failed to get process memory info".to_string(),
+                    );
                     hm
                 })
         }
@@ -359,7 +362,7 @@ fn mem_info() -> std::collections::HashMap<String, String> {
             let mut hm = std::collections::HashMap::new();
             hm.insert("error".to_string(), "Failed to get current PID".to_string());
             hm
-        },
+        }
     };
     memory_info
 }
@@ -377,7 +380,7 @@ fn mem_info() -> std::collections::HashMap<String, String> {
 )]
 pub async fn compact_handler(State(state): State<AppState>) -> impl IntoResponse {
     let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
-    
+
     if let Some(compactor) = &state.compactor {
         match compactor.trigger_compaction().await {
             Ok(message) => {
@@ -407,6 +410,6 @@ pub async fn compact_handler(State(state): State<AppState>) -> impl IntoResponse
             message: "Compactor not available".to_string(),
             memory_info: None,
         };
-                (StatusCode::SERVICE_UNAVAILABLE, Json(response))
+        (StatusCode::SERVICE_UNAVAILABLE, Json(response))
     }
 }
