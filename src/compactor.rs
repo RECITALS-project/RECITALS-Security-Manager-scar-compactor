@@ -359,27 +359,20 @@ impl FileCompactor {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Bucket store not configured"))?;
 
-        let bucket_canon = std::fs::canonicalize(bucket_store)?;
-
-        let file_path_str = file_path.to_string();
-        let bucket_store_str = bucket_store.to_string_lossy().to_string();
-
-        let normalized_file_path = if file_path_str.starts_with("./")
-            && (bucket_store_str.starts_with("./") || bucket_store_str == ".")
-        {
-            &file_path[2..]
-        } else {
-            file_path
-        };
-
-        debug!("validate_file_in_bucket: bucket_store={}, file_path={}, normalized={}", 
-            bucket_store.display(), file_path, normalized_file_path);
+        // file_path is relative to CWD, so resolve via CWD
+        let cwd = std::env::current_dir()
+            .map_err(|e| anyhow::anyhow!("Failed to get CWD: {}", e))?;
         
-        let candidate = bucket_canon.join(normalized_file_path);
-        debug!("validate_file_in_bucket: candidate={}", candidate.display());
-
+        let candidate = cwd.join(file_path);
+        
+        // Canonicalize both to resolve . and .. 
+        let bucket_canon = std::fs::canonicalize(bucket_store)?;
         let candidate_canon = std::fs::canonicalize(&candidate)?;
+        
+        debug!("validate_file_in_bucket: cwd={}, bucket_store={}, file_path={}, candidate={}", 
+            cwd.display(), bucket_store.display(), file_path, candidate_canon.display());
 
+        // Security check: ensure resolved path is within bucket_store
         if !candidate_canon.starts_with(&bucket_canon) {
             return Err(anyhow::anyhow!("Path traversal detected"));
         }
