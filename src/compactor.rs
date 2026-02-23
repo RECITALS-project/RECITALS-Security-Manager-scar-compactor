@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -307,6 +308,23 @@ impl FileCompactor {
         Ok(())
     }
 
+    fn validate_file_in_bucket(&self, file_path: &str) -> Result<PathBuf> {
+        let bucket_store = self.config.bucket_store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Bucket store not configured"))?;
+
+        let bucket_canon = std::fs::canonicalize(bucket_store)?;
+
+        let candidate = bucket_canon.join(file_path);
+
+        let candidate_canon = std::fs::canonicalize(&candidate)?;
+
+        if !candidate_canon.starts_with(&bucket_canon) {
+            return Err(anyhow::anyhow!("Path traversal detected"));
+        }
+
+        Ok(candidate_canon)
+    }
     
     async fn compact_files_in_index(&self, index: &str, only_new: bool) -> Result<()> {
         info!("Checking for {}files to compact in {}...", if only_new { "new " } else { "" }, index);
@@ -539,15 +557,22 @@ impl FileCompactor {
             date
         );
 
+        // Validate all file paths are within bucket store.
+        let mut validated_files: Vec<String> = Vec::new();
+        for validated_file in files {
+            self.validate_file_in_bucket(validated_file)?;
+            validated_files.push(validated_file.clone());
+        }
+
         // Create the compacted filename
         let timestamps: Result<Vec<DateTime<Utc>>, _> =
-            files.iter().map(|f| extract_timestamp(f)).collect();
+            validated_files.iter().map(|f| extract_timestamp(f)).collect();
 
         let timestamps = timestamps?;
         let min_time = timestamps.iter().min().unwrap();
         let max_time = timestamps.iter().max().unwrap();
 
-        let bucket_dir = Path::new(&files[0])
+        let bucket_dir = Path::new(&validated_files[0])
             .parent()
             .ok_or_else(|| anyhow::anyhow!("No parent directory"))?;
 
@@ -562,16 +587,16 @@ impl FileCompactor {
         let tmp_compacted_filename = format!("{compacted_filename}.tmp");
 
         // Get stats before compaction
-        let total_stats = self.get_files_stats(files)?;
+        let total_stats = self.get_files_stats(&validated_files)?;
         info!("Files to compress: {:?}, Total Size: {:.2} MB, Total raw size: {:.2} MB, Total number of records: {}", 
-              files, total_stats.size as f64 / (1024.0 * 1024.0),
+              validated_files, total_stats.size as f64 / (1024.0 * 1024.0),
               total_stats.raw_size as f64 / (1024.0 * 1024.0), total_stats.rows);
 
         // Perform the actual compaction
         let start_time = std::time::Instant::now();
 
         match merge_parquet_files(
-            files,
+            &validated_files,
             &tmp_compacted_filename,
             self.config.read_batch_size,
             self.config.write_batch_size,
@@ -583,7 +608,7 @@ impl FileCompactor {
             Ok(_) => {
                 info!(
                     "Successfully merged {} files into {}",
-                    files.len(),
+                    validated_files.len(),
                     tmp_compacted_filename
                 );
             }
@@ -629,7 +654,7 @@ impl FileCompactor {
         let (start_time, end_time) = Self::get_times_from_bucket_id(&bucket_id)?;
 
         // Update Redis/storage with new file info
-        if let Some(index) = self.extract_index_from_path(&files[0]) {
+        if let Some(index) = self.extract_index_from_path(&validated_files[0]) {
             let bucket_info: BucketInfo = BucketInfo {
                 index: index.to_lowercase(),
                 bucket_id: bucket_id.clone(),
@@ -659,14 +684,14 @@ impl FileCompactor {
             self.add_bucket_info(bucket_info)?;
 
             // Mark old files for removal and remove from Redis
-            for file in files {
-                let old_filename = format!("{file}.old");
-                if Path::new(file).exists() {
-                    std::fs::rename(file, &old_filename)?;
-                    debug!("Renamed {} to {}", file, old_filename);
+            for validated_file in &validated_files {
+                let old_filename = format!("{validated_file}.old");
+                if Path::new(validated_file).exists() {
+                    std::fs::rename(validated_file, &old_filename)?;
+                    debug!("Renamed {} to {}", validated_file, old_filename);
                 }
 
-                if let Ok(bucket_id) = bucket_id_from_filename(file) {
+                if let Ok(bucket_id) = bucket_id_from_filename(validated_file) {
                     // Ensure schema is removed via dedicated API when using Redis
                     if let Some(client) = &self.redis_client {
                         if let Err(e) = client.delete_bucket_schema(&index, &bucket_id) {
@@ -680,7 +705,7 @@ impl FileCompactor {
         } else {
             Err(anyhow::anyhow!(
                 "Failed to extract index from file path: {}",
-                files[0]
+                validated_files[0]
             ))?
         }
     }

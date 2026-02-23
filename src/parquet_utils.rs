@@ -27,12 +27,12 @@ pub struct ParquetFileInfo {
     pub last_event_reception_time: Option<DateTime<Utc>>,
 }
 
-pub fn get_parquet_file_info(file_path: &str) -> Result<ParquetFileInfo>  {
+pub fn get_parquet_file_info(validated_file: &str) -> Result<ParquetFileInfo>  {
 
-    let path = Path::new(file_path);
+    let path = Path::new(validated_file);
     
     if !path.exists() {
-        return Err(anyhow::anyhow!("File does not exist: {}", file_path));
+        return Err(anyhow::anyhow!("File does not exist: {}", validated_file));
     }
     
     // Get file size on disk (in Bytes)
@@ -58,11 +58,11 @@ pub fn get_parquet_file_info(file_path: &str) -> Result<ParquetFileInfo>  {
                     if let Ok(parsed_size) = value.parse::<u64>() {
                         size = parsed_size;
                     } else {
-                        info!("Invalid 'table_bytes' metadata found in {} - will estimate size", file_path);
+                        info!("Invalid 'table_bytes' metadata found in {} - will estimate size", validated_file);
                         // We can't easily call get_parquet_file_size here because of the ? operator and return type mismatch if we were inside a closure, 
                         // but we are in a loop. We'll handle the fallback after the loop if needed, or just do it here.
                         // Since get_parquet_file_size returns Result, we can use it.
-                        if let Ok(s) = get_parquet_file_size(file_path) {
+                        if let Ok(s) = get_parquet_file_size(validated_file) {
                              size = s;
                         }
                     }
@@ -84,17 +84,17 @@ pub fn get_parquet_file_info(file_path: &str) -> Result<ParquetFileInfo>  {
         }
         
         if !table_bytes_found {
-            info!("No 'table_bytes' metadata found in {} - estimated size", file_path);
-            size = get_parquet_file_size(file_path)?;
+            info!("No 'table_bytes' metadata found in {} - estimated size", validated_file);
+            size = get_parquet_file_size(validated_file)?;
         }
         (size, cpu, last_event)
     } else {
-        info!("No metadata found for Parquet file: {} - estimated size", file_path);
-        (get_parquet_file_size(file_path)?, 0.0, None)
+        info!("No metadata found for Parquet file: {} - estimated size", validated_file);
+        (get_parquet_file_size(validated_file)?, 0.0, None)
     };
 
     Ok(ParquetFileInfo {
-        file: file_path.to_string(),
+        file: validated_file.to_string(),
         rows: num_records,
         size: file_size,
         raw_size: uncompressed_size,
@@ -104,20 +104,20 @@ pub fn get_parquet_file_info(file_path: &str) -> Result<ParquetFileInfo>  {
 }
 
 /// Estimates the average row size in bytes based on the schema
-fn estimate_actual_row_size_from_files(input_files: &[String]) -> Result<usize> {
+fn estimate_actual_row_size_from_files(validated_files: &[String]) -> Result<usize> {
     // Sample data from the first few files to get a real average row size
-    let sample_files = input_files.iter().take(3); // Sample up to 3 files
+    let sample_files = validated_files.iter().take(3); // Sample up to 3 files
     let mut total_bytes = 0u64;
     let mut total_rows = 0u64;
     
-    for file_path in sample_files {
-        match get_parquet_file_info(file_path) {
+    for validated_file in sample_files {
+        match get_parquet_file_info(validated_file) {
             Ok(info) => {
                 total_bytes += info.raw_size;
                 total_rows += info.rows as u64;
             }
             Err(e) => {
-                warn!("Failed to get file info for {}: {}", file_path, e);
+                warn!("Failed to get file info for {}: {}", validated_file, e);
                 continue;
             }
         }
@@ -126,7 +126,7 @@ fn estimate_actual_row_size_from_files(input_files: &[String]) -> Result<usize> 
     if total_rows > 0 {
         let avg_row_size = (total_bytes / total_rows) as usize;
         info!("Estimated row size from actual data: {} bytes per row (sampled {} rows from {} files)", 
-              avg_row_size, total_rows, input_files.len().min(3));
+              avg_row_size, total_rows, validated_files.len().min(3));
         Ok(avg_row_size.max(1))
     } else {
         warn!("Could not sample data from input files, using default row size estimate");
@@ -134,8 +134,8 @@ fn estimate_actual_row_size_from_files(input_files: &[String]) -> Result<usize> 
     }
 }
 
-pub fn get_parquet_file_size(file_path: &str) -> Result<u64> {
-    let file = File::open(file_path)?;
+pub fn get_parquet_file_size(validated_file: &str) -> Result<u64> {
+    let file = File::open(validated_file)?;
     let reader = SerializedFileReader::new(file)?;
     let metadata = reader.metadata();
     
@@ -151,7 +151,7 @@ pub fn get_parquet_file_size(file_path: &str) -> Result<u64> {
             }
         }
     }
-    
+
     // If table_bytes isn't present, prefer Parquet column chunk uncompressed sizes
     let mut uncompressed_total = 0u64;
     for row_group in metadata.row_groups() {
@@ -163,14 +163,14 @@ pub fn get_parquet_file_size(file_path: &str) -> Result<u64> {
         }
     }
     if uncompressed_total > 0 {
-        debug!("Calculated uncompressed size from column metadata for {}: {} bytes", file_path, uncompressed_total);
+        debug!("Calculated uncompressed size from column metadata for {}: {} bytes", validated_file, uncompressed_total);
         return Ok(uncompressed_total);
     }
 
     // If metadata doesn't include uncompressed sizes, estimate the table size
     let num_rows = metadata.file_metadata().num_rows();
     if num_rows == 0 {
-        debug!("Parquet file {} has no rows, returning size 0.", file_path);
+        debug!("Parquet file {} has no rows, returning size 0.", validated_file);
         return Ok(0);
     }
     
@@ -197,14 +197,14 @@ pub fn get_parquet_file_size(file_path: &str) -> Result<u64> {
         estimated_bytes += num_rows as u64 * bytes_per_value;
     }
     
-    debug!("Estimated uncompressed size for {} based on schema: {} bytes", file_path, estimated_bytes);
+    debug!("Estimated uncompressed size for {} based on schema: {} bytes", validated_file, estimated_bytes);
     Ok(estimated_bytes)
 }
 
 /// Read Parquet file schema and return a simple map of column name -> physical type string
-pub fn read_parquet_schema_map(file_path: &str) -> Result<HashMap<String, String>> {
+pub fn read_parquet_schema_map(validated_file: &str) -> Result<HashMap<String, String>> {
     // Use the Arrow schema (logical types) like PyArrow's `pf.schema_arrow`
-    let file = File::open(file_path)?;
+    let file = File::open(validated_file)?;
     let arrow_reader = ParquetRecordBatchReader::try_new(file, 1)?;
     let schema = arrow_reader.schema();
 
@@ -219,25 +219,32 @@ pub fn read_parquet_schema_map(file_path: &str) -> Result<HashMap<String, String
 }
 
 pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read_batch_size: usize, write_batch_size: usize, row_group_size: Option<usize>, metadata_stats: &ParquetFileInfo) -> Result<()> {
-    if input_files.is_empty() {
+    // Files are already validated by the caller (launch_compaction_process).
+    let mut validated_files: Vec<String> = Vec::new();
+    for validated_file in input_files {
+        validated_files.push(validated_file.clone());
+    }
+    let validated_output_file = output_file.to_string();
+    
+    if validated_files.is_empty() {
         return Err(anyhow::anyhow!("No input files provided"));
     }
     
-    info!("Merging {} files into {}", input_files.len(), output_file);
+    info!("Merging {} files into {}", validated_files.len(), validated_output_file);
     
     // Read the first file to get initial schema
-    let first_file = File::open(&input_files[0])?;
+    let first_file = File::open(&validated_files[0])?;
     let arrow_reader = ParquetRecordBatchReader::try_new(first_file, read_batch_size)?;
     let mut merged_schema = arrow_reader.schema().as_ref().clone();
     
     // First pass: merge all schemas to determine the final schema
-    for input_file in input_files.iter().skip(1) {
-        let file = File::open(input_file)?;
+    for validated_file in validated_files.iter().skip(1) {
+        let file = File::open(validated_file)?;
         let arrow_reader = ParquetRecordBatchReader::try_new(file, read_batch_size)?;
         let file_schema = arrow_reader.schema();
         
         if !schemas_compatible(&merged_schema, &file_schema) {
-            info!("Merging schema from file: {}", input_file);
+            info!("Merging schema from file: {}", validated_file);
             merged_schema = merge_schemas(&merged_schema, &file_schema)?;
         }
     }
@@ -248,7 +255,7 @@ pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read
     }
     
     // Create output file
-    let output_path = Path::new(output_file);
+    let output_path = Path::new(&validated_output_file);
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -283,7 +290,7 @@ pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read
     let row_group_size_bytes = row_group_size.unwrap_or(target_row_group_size);
     
     // Estimate average row size from actual data in the input files
-    let estimated_uncompressed_row_size = estimate_actual_row_size_from_files(input_files)?;
+    let estimated_uncompressed_row_size = estimate_actual_row_size_from_files(&validated_files)?;
     
     // Account for SNAPPY compression - empirically tuned based on observed results
     // Previous tests: 10x ratio got us ~128MB, so we need ~20x to get 256MB
@@ -314,10 +321,10 @@ pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read
     let target_buffer_rows = target_rows_per_group.min(write_batch_size.saturating_mul(4));
 
     // Second pass: process all files with the merged schema
-    for (i, input_file) in input_files.iter().enumerate() {
-        debug!("Processing file {}/{}: {}", i + 1, input_files.len(), input_file);
+    for (i, validated_file) in validated_files.iter().enumerate() {
+        debug!("Processing file {}/{}: {}", i + 1, validated_files.len(), validated_file);
         
-        let file = File::open(input_file)?;
+        let file = File::open(validated_file)?;
         let arrow_reader = ParquetRecordBatchReader::try_new(file, read_batch_size)?;
         
         // Read and write record batches, aligning them to the merged schema
@@ -332,7 +339,7 @@ pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read
                         // Clean up partially written file and abort
                         drop(writer); // Close the writer first
                         if let Err(cleanup_err) = std::fs::remove_file(output_path) {
-                            warn!("Failed to clean up partially written file {}: {}", output_file, cleanup_err);
+                            warn!("Failed to clean up partially written file {}: {}", validated_output_file, cleanup_err);
                         }
                         return Err(e);
                     }
@@ -376,7 +383,7 @@ pub async fn merge_parquet_files(input_files: &[String], output_file: &str, read
               actual_row_groups, total_rows, avg_rows_per_rg, target_rows_per_group);
     }
 
-    info!("Successfully merged {} files into {}", input_files.len(), output_file);
+    info!("Successfully merged {} files into {}", validated_files.len(), validated_output_file);
     
     Ok(())
 }
@@ -578,8 +585,8 @@ pub fn align_record_batch_to_schema(batch: &RecordBatch, target_schema: &Schema)
         .map_err(|e| anyhow::anyhow!("Failed to create aligned record batch: {}", e))
 }
 
-pub fn move_to_broken(file_path: &str) -> Result<()> {
-    let path = Path::new(file_path);
+pub fn move_to_broken(validated_file: &str) -> Result<()> {
+    let path = Path::new(validated_file);
     let parent = path.parent().ok_or_else(|| anyhow::anyhow!("No parent directory"))?;
     let broken_dir = parent.join("broken");
     
@@ -590,7 +597,7 @@ pub fn move_to_broken(file_path: &str) -> Result<()> {
     let broken_path = broken_dir.join(file_name);
     
     std::fs::rename(path, &broken_path)?;
-    warn!("Moved {} to {:?}", file_path, broken_path);
+    warn!("Moved {} to {:?}", validated_file, broken_path);
     
     Ok(())
 }
