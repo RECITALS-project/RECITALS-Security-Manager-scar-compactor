@@ -1,3 +1,6 @@
+variables:
+  PUBLIC_REGISTRY_IMAGE: dregistry.pdmfc.com/pdm/ci-security
+
 .security-job-template:
   stage: security
   tags:
@@ -8,7 +11,7 @@
 
 .semgrep-template:
   extends: .security-job-template
-  image: $PUB_REGISTRY_URL/pdm/ci-security:semgrep
+  image: $PUBLIC_REGISTRY_IMAGE:semgrep
   artifacts:
     reports:
       sast: $REPORT_FILE
@@ -33,24 +36,26 @@ sql-injection-scan:
     SCAN_SCRIPT: check_sqli_code
     REPORT_FILE: sqli_semgrep_$CI_JOB_ID.json
 
-web-api-scan:
+semgrep-sast-scan:
   extends: .semgrep-template
   script:
-    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR" --exclude-rule "rust.actix.path-traversal.tainted-path.tainted-path" --config "$CI_PROJECT_DIR/.semgrep/rules/"
+    - EXCLUDE_RULE="rust.actix.path-traversal.tainted-path.tainted-path"
+    - CONFIG_PATH="$CI_PROJECT_DIR/.semgrep/rules/"
+    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR" --exclude-rule "$EXCLUDE_RULE" --config "$CONFIG_PATH"
   variables:
-    SCAN_SCRIPT: scan_web_api
-    REPORT_FILE: web_api_semgrep_$CI_JOB_ID.json
+    SCAN_SCRIPT: scan_sast_semgrep
+    REPORT_FILE: sast_semgrep_$CI_JOB_ID.json
 
 cargo-dependency-vulnerability-scan:
   extends: .dependency-scan-template
-  image: $PUB_REGISTRY_URL/pdm/ci-security:cargo-audit
+  image: $PUBLIC_REGISTRY_IMAGE:cargo-audit
   variables:
     SCAN_SCRIPT: scan_deps_cargo
     REPORT_FILE: deps_cargo_audit_$CI_JOB_ID.json
 
 trivy-dependency-vulnerability-scan:
   extends: .dependency-scan-template
-  image: $PUB_REGISTRY_URL/pdm/ci-security:trivy
+  image: $PUBLIC_REGISTRY_IMAGE:trivy
   variables:
     SCAN_SCRIPT: scan_deps_trivy
     REPORT_FILE: deps_trivy_$CI_JOB_ID.json
