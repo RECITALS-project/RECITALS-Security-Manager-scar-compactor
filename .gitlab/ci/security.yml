@@ -20,8 +20,6 @@ variables:
 
 .dependency-scan-template:
   extends: .security-job-template
-  script:
-    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR"
   artifacts:
     reports:
       sast: $REPORT_FILE
@@ -49,13 +47,18 @@ semgrep-sast-scan:
 cargo-dependency-vulnerability-scan:
   extends: .dependency-scan-template
   image: $PUBLIC_REGISTRY_IMAGE:cargo-audit
+  script:
+    - scan_deps_cargo --path "$CI_PROJECT_DIR"
   variables:
-    SCAN_SCRIPT: scan_deps_cargo
     REPORT_FILE: deps_cargo_audit_$CI_JOB_ID.json
 
 trivy-dependency-vulnerability-scan:
   extends: .dependency-scan-template
   image: $PUBLIC_REGISTRY_IMAGE:trivy
+  script:
+    - EXC_DIR_TARGET="$CI_PROJECT_DIR/target"
+    - EXC_DIR_GIT="$CI_PROJECT_DIR/.git"
+    - EXC_DIR_CARGO="$CI_PROJECT_DIR/.cargo/registry"
+    - scan_deps_trivy --path "$CI_PROJECT_DIR" --skip-dirs "$EXC_DIR_TARGET,$EXC_DIR_GIT,$EXC_DIR_CARGO"
   variables:
-    SCAN_SCRIPT: scan_deps_trivy
     REPORT_FILE: deps_trivy_$CI_JOB_ID.json
