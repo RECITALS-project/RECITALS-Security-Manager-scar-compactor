@@ -34,6 +34,7 @@ async fn test_compactor_integration() {
         http_port: 8080,
         sync_on_startup: false,
         background_sync: false,
+        agent_ttl: 3600,
     };
 
     let running = Arc::new(AtomicBool::new(true));

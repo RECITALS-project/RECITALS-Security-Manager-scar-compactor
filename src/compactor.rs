@@ -360,17 +360,22 @@ impl FileCompactor {
             .ok_or_else(|| anyhow::anyhow!("Bucket store not configured"))?;
 
         // file_path is relative to CWD, so resolve via CWD
-        let cwd = std::env::current_dir()
-            .map_err(|e| anyhow::anyhow!("Failed to get CWD: {}", e))?;
-        
+        let cwd =
+            std::env::current_dir().map_err(|e| anyhow::anyhow!("Failed to get CWD: {}", e))?;
+
         let candidate = cwd.join(file_path);
-        
-        // Canonicalize both to resolve . and .. 
+
+        // Canonicalize both to resolve . and ..
         let bucket_canon = std::fs::canonicalize(bucket_store)?;
         let candidate_canon = std::fs::canonicalize(&candidate)?;
-        
-        debug!("validate_file_in_bucket: cwd={}, bucket_store={}, file_path={}, candidate={}", 
-            cwd.display(), bucket_store.display(), file_path, candidate_canon.display());
+
+        debug!(
+            "validate_file_in_bucket: cwd={}, bucket_store={}, file_path={}, candidate={}",
+            cwd.display(),
+            bucket_store.display(),
+            file_path,
+            candidate_canon.display()
+        );
 
         // Security check: ensure resolved path is within bucket_store
         if !candidate_canon.starts_with(&bucket_canon) {

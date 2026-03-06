@@ -1,3 +1,4 @@
+mod agent_tracker;
 mod bucket_info_store;
 mod compactor;
 mod config;
@@ -36,8 +37,9 @@ use crate::bucket_info_store::run_initial_sync;
 use crate::compactor::FileCompactor;
 use crate::config::load_config;
 use crate::http_handlers::{
-    compact_handler, health_handler, index_handler, memory_handler, ready_handler, version_handler,
-    AppState, CompactResponse, HealthResponse, ReadyResponse, RealRedisOps, VersionResponse,
+    agent_handler, agents_handler, compact_handler, health_handler, index_handler, memory_handler,
+    ready_handler, version_handler, AgentDetailResponse, AgentListResponse, AppState,
+    CompactResponse, HealthResponse, ReadyResponse, RealRedisOps, VersionResponse,
 };
 use crate::memory_monitor::MemoryMonitor;
 use std::sync::Mutex;
@@ -51,15 +53,22 @@ use std::sync::Mutex;
         http_handlers::memory_handler,
         http_handlers::compact_handler,
         http_handlers::index_handler,
+        http_handlers::agents_handler,
+        http_handlers::agent_handler,
     ),
     components(
-        schemas(HealthResponse, ReadyResponse, VersionResponse, CompactResponse)
+        schemas(
+            HealthResponse, ReadyResponse, VersionResponse, CompactResponse,
+            AgentListResponse, AgentDetailResponse,
+            agent_tracker::AgentInfo,
+        )
     ),
     tags(
         (name = "health", description = "Health and readiness endpoints"),
         (name = "info", description = "Service information endpoints"),
         (name = "operations", description = "Compaction operations"),
-        (name = "data", description = "Data ingestion endpoints")
+        (name = "data", description = "Data ingestion endpoints"),
+        (name = "agents", description = "Connected agent registry")
     ),
     info(
         title = "Compactor API",
@@ -75,12 +84,24 @@ async fn run_http_server(
     http_addr: SocketAddr,
     running: Arc<AtomicBool>,
     compactor: Option<Arc<FileCompactor>>,
+    host_id: String,
+    agent_ttl: u64,
 ) -> Result<()> {
     let client = redis::Client::open(redis_url.as_str())?;
     let redis_ops = Arc::new(Mutex::new(RealRedisOps { client }));
+
+    let agent_client = redis::Client::open(redis_url.as_str())?;
+    let agent_tracker = Arc::new(crate::agent_tracker::AgentTracker::new(
+        agent_client,
+        host_id,
+        agent_ttl,
+    ));
+    let cleanup_handle = Arc::clone(&agent_tracker).start_cleanup(running.clone());
+
     let state = AppState {
         redis_ops,
         compactor: compactor.clone(),
+        agent_tracker: Some(agent_tracker),
     };
 
     let app = Router::new()
@@ -91,6 +112,8 @@ async fn run_http_server(
         .route("/version", get(version_handler))
         .route("/memory", get(memory_handler))
         .route("/compact", post(compact_handler))
+        .route("/agents", get(agents_handler))
+        .route("/agents/{agent_id}", get(agent_handler))
         .with_state(state);
 
     info!("HTTP server listening on {}", http_addr);
@@ -107,6 +130,7 @@ async fn run_http_server(
         })
         .await?;
 
+    cleanup_handle.await.ok();
     Ok(())
 }
 
@@ -301,12 +325,16 @@ async fn main() -> Result<()> {
             let http_addr = SocketAddr::from(([0, 0, 0, 0], http_port));
             let redis_url_clone = redis_url.clone();
             let running_clone = running.clone();
+            let host_id_clone = config.host_id.clone();
+            let agent_ttl = config.agent_ttl;
             Some(tokio::spawn(async move {
                 if let Err(e) = run_http_server(
                     redis_url_clone,
                     http_addr,
                     running_clone,
                     Some(compactor.clone()),
+                    host_id_clone,
+                    agent_ttl,
                 )
                 .await
                 {

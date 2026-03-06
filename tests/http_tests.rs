@@ -72,6 +72,7 @@ async fn test_ready_endpoint_redis_connected() {
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
             compactor: None,
+            agent_tracker: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -97,6 +98,7 @@ async fn test_index_endpoint_success() {
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
             compactor: None,
+            agent_tracker: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -130,6 +132,7 @@ async fn test_index_endpoint_with_headers() {
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
             compactor: None,
+            agent_tracker: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -168,6 +171,7 @@ async fn test_index_endpoint_empty_body() {
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
             compactor: None,
+            agent_tracker: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -197,6 +201,7 @@ async fn test_endpoints_not_found() {
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
             compactor: None,
+            agent_tracker: None,
         });
 
     let server = TestServer::new(app).unwrap();
@@ -219,6 +224,7 @@ async fn test_compact_endpoint_no_compactor() {
         .with_state(AppState {
             redis_ops: Arc::new(Mutex::new(mock_redis)),
             compactor: None,
+            agent_tracker: None,
         });
 
     let server = TestServer::new(app).unwrap();

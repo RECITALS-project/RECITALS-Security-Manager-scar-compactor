@@ -1,3 +1,4 @@
+pub mod agent_tracker;
 pub mod compactor;
 pub mod config;
 pub mod http_handlers;

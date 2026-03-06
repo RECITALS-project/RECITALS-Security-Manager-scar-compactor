@@ -1,0 +1,342 @@
+use redis::Commands;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tracing::{debug, error};
+use utoipa::ToSchema;
+
+/// Information about a connected SCAR collector agent.
+#[derive(Serialize, Deserialize, Clone, Debug, ToSchema)]
+pub struct AgentInfo {
+    pub agent_id: String,
+    /// RFC3339 timestamp of the first observed packet from this agent.
+    pub first_seen: String,
+    /// RFC3339 timestamp of the most recent packet from this agent.
+    pub last_seen: String,
+    pub agent_version: String,
+    pub data_format: String,
+    pub timezone: String,
+    pub locale: String,
+    pub source_ip: String,
+    pub source_port: String,
+    pub total_bytes: u64,
+    pub total_packets: u64,
+    /// Bytes received in the current 1-minute window (absent when zero or unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_bytes_1m: Option<u64>,
+    /// Packets received in the current 1-minute window (absent when zero or unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_packets_1m: Option<u64>,
+}
+
+impl AgentInfo {
+    fn from_hash(agent_id: &str, map: &HashMap<String, String>) -> Option<Self> {
+        if map.is_empty() {
+            return None;
+        }
+        Some(Self {
+            agent_id: agent_id.to_string(),
+            first_seen: map.get("first_seen").cloned().unwrap_or_default(),
+            last_seen: map.get("last_seen").cloned().unwrap_or_default(),
+            agent_version: map.get("agent_version").cloned().unwrap_or_default(),
+            data_format: map.get("data_format").cloned().unwrap_or_default(),
+            timezone: map.get("timezone").cloned().unwrap_or_default(),
+            locale: map.get("locale").cloned().unwrap_or_default(),
+            source_ip: map.get("source_ip").cloned().unwrap_or_default(),
+            source_port: map.get("source_port").cloned().unwrap_or_default(),
+            total_bytes: map
+                .get("total_bytes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            total_packets: map
+                .get("total_packets")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            throughput_bytes_1m: None,
+            throughput_packets_1m: None,
+        })
+    }
+}
+
+/// Redis-backed registry of SCAR collector agents that have pushed data to this instance.
+///
+/// Key layout (all scoped to `host_id`):
+/// - `agents:<host_id>`                        — Set of known agent IDs
+/// - `agent:<host_id>:<agent_id>`              — Hash with agent metadata (TTL = agent_ttl)
+/// - `agent_tp:<host_id>:<agent_id>:<minute>`  — Hash with per-minute throughput (TTL = agent_ttl)
+pub struct AgentTracker {
+    client: redis::Client,
+    pub host_id: String,
+    /// TTL in seconds applied to every agent key and throughput bucket.
+    pub agent_ttl: u64,
+}
+
+impl AgentTracker {
+    pub fn new(client: redis::Client, host_id: String, agent_ttl: u64) -> Self {
+        Self {
+            client,
+            host_id,
+            agent_ttl,
+        }
+    }
+
+    fn registry_key(&self) -> String {
+        format!("agents:{}", self.host_id)
+    }
+
+    fn agent_key(&self, agent_id: &str) -> String {
+        format!("agent:{}:{}", self.host_id, agent_id)
+    }
+
+    fn throughput_key(&self, agent_id: &str, minute_bucket: u64) -> String {
+        format!("agent_tp:{}:{}:{}", self.host_id, agent_id, minute_bucket)
+    }
+
+    fn current_minute_bucket() -> u64 {
+        chrono::Utc::now().timestamp() as u64 / 60
+    }
+
+    /// Resolve data format from the `metago-format` header, falling back to `content-type`,
+    /// then `"unknown"`.
+    pub fn detect_format(format_header: Option<&str>, content_type_header: Option<&str>) -> String {
+        format_header
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| content_type_header.filter(|s| !s.trim().is_empty()))
+            .unwrap_or("unknown")
+            .to_string()
+    }
+
+    /// Write agent metadata and throughput counters to Redis in a single pipeline round-trip.
+    ///
+    /// Intended to be called inside `tokio::task::spawn_blocking` — all I/O is synchronous.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_agent(
+        &self,
+        agent_id: &str,
+        agent_version: &str,
+        data_format: &str,
+        timezone: &str,
+        locale: &str,
+        source_ip: &str,
+        source_port: &str,
+        data_len: usize,
+    ) -> Result<(), redis::RedisError> {
+        let mut conn = self.client.get_connection()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let agent_key = self.agent_key(agent_id);
+        let registry_key = self.registry_key();
+        let tp_key = self.throughput_key(agent_id, Self::current_minute_bucket());
+        let ttl = self.agent_ttl as i64;
+        let data_len_i64 = data_len as i64;
+
+        // Single pipeline — 14 commands, 1 network round-trip.
+        let mut pipe = redis::pipe();
+        pipe.sadd(&registry_key, agent_id)
+            .ignore()
+            // Preserve original first_seen — only set if the field does not already exist.
+            .cmd("HSETNX")
+            .arg(&agent_key)
+            .arg("first_seen")
+            .arg(&now)
+            .ignore()
+            // Overwrite mutable fields.
+            .hset(&agent_key, "last_seen", &now)
+            .ignore()
+            .hset(&agent_key, "agent_version", agent_version)
+            .ignore()
+            .hset(&agent_key, "data_format", data_format)
+            .ignore()
+            .hset(&agent_key, "timezone", timezone)
+            .ignore()
+            .hset(&agent_key, "locale", locale)
+            .ignore()
+            .hset(&agent_key, "source_ip", source_ip)
+            .ignore()
+            .hset(&agent_key, "source_port", source_port)
+            .ignore()
+            // Accumulate counters.
+            .hincr(&agent_key, "total_bytes", data_len_i64)
+            .ignore()
+            .hincr(&agent_key, "total_packets", 1i64)
+            .ignore()
+            .expire(&agent_key, ttl)
+            .ignore()
+            // Per-minute throughput bucket.
+            .hincr(&tp_key, "bytes", data_len_i64)
+            .ignore()
+            .hincr(&tp_key, "packets", 1i64)
+            .ignore()
+            .expire(&tp_key, ttl)
+            .ignore();
+
+        let _: Vec<redis::Value> = pipe.query(&mut conn)?;
+        Ok(())
+    }
+
+    /// Return all known agents sorted by `last_seen` descending.
+    ///
+    /// Uses 3 pipelined round-trips regardless of agent count (up to 1000 agents per batch).
+    pub fn list_agents(&self) -> Result<Vec<AgentInfo>, redis::RedisError> {
+        let mut conn = self.client.get_connection()?;
+        let agent_ids: Vec<String> = conn.smembers(self.registry_key())?;
+
+        if agent_ids.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Round 2: batch HGETALL for all agents.
+        let mut pipe = redis::pipe();
+        for id in &agent_ids {
+            pipe.hgetall(self.agent_key(id));
+        }
+        let agent_maps: Vec<HashMap<String, String>> = pipe.query(&mut conn)?;
+
+        // Round 3: batch HGETALL for current-minute throughput.
+        let minute_bucket = Self::current_minute_bucket();
+        let mut tp_pipe = redis::pipe();
+        for id in &agent_ids {
+            tp_pipe.hgetall(self.throughput_key(id, minute_bucket));
+        }
+        let tp_maps: Vec<HashMap<String, String>> = tp_pipe.query(&mut conn)?;
+
+        let mut agents: Vec<AgentInfo> = agent_ids
+            .iter()
+            .zip(agent_maps.iter())
+            .zip(tp_maps.iter())
+            .filter_map(|((id, map), tp_map)| {
+                let mut info = AgentInfo::from_hash(id, map)?;
+                info.throughput_bytes_1m = tp_map.get("bytes").and_then(|v| v.parse().ok());
+                info.throughput_packets_1m = tp_map.get("packets").and_then(|v| v.parse().ok());
+                Some(info)
+            })
+            .collect();
+
+        // RFC3339 strings sort lexicographically identically to chronological order.
+        agents.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+
+        Ok(agents)
+    }
+
+    /// Return a single agent by ID, or `None` if the key has expired.
+    pub fn get_agent(&self, agent_id: &str) -> Result<Option<AgentInfo>, redis::RedisError> {
+        let mut conn = self.client.get_connection()?;
+        let minute_bucket = Self::current_minute_bucket();
+
+        let mut pipe = redis::pipe();
+        pipe.hgetall(self.agent_key(agent_id))
+            .hgetall(self.throughput_key(agent_id, minute_bucket));
+
+        let (agent_map, tp_map): (HashMap<String, String>, HashMap<String, String>) =
+            pipe.query(&mut conn)?;
+
+        match AgentInfo::from_hash(agent_id, &agent_map) {
+            None => Ok(None),
+            Some(mut info) => {
+                info.throughput_bytes_1m = tp_map.get("bytes").and_then(|v| v.parse().ok());
+                info.throughput_packets_1m = tp_map.get("packets").and_then(|v| v.parse().ok());
+                Ok(Some(info))
+            }
+        }
+    }
+
+    /// Remove registry entries whose backing hash has expired (TTL elapsed).
+    ///
+    /// Mirrors the pattern used by `node_presence` cleanup. Returns the number of stale entries
+    /// removed.
+    pub fn cleanup_stale_agents(&self) -> Result<usize, redis::RedisError> {
+        let mut conn = self.client.get_connection()?;
+        let registry_key = self.registry_key();
+        let agent_ids: Vec<String> = conn.smembers(&registry_key)?;
+
+        if agent_ids.is_empty() {
+            return Ok(0);
+        }
+
+        // Pipelined EXISTS check.
+        let mut pipe = redis::pipe();
+        for id in &agent_ids {
+            pipe.exists(self.agent_key(id));
+        }
+        let exists: Vec<i64> = pipe.query(&mut conn)?;
+
+        let stale: Vec<&str> = agent_ids
+            .iter()
+            .zip(exists.iter())
+            .filter_map(|(id, &alive)| if alive == 0 { Some(id.as_str()) } else { None })
+            .collect();
+
+        if !stale.is_empty() {
+            let mut rm_pipe = redis::pipe();
+            for id in &stale {
+                rm_pipe.srem(&registry_key, id).ignore();
+            }
+            let _: Vec<redis::Value> = rm_pipe.query(&mut conn)?;
+            debug!(
+                "Agent cleanup: removed {} stale registry entries",
+                stale.len()
+            );
+        }
+
+        Ok(stale.len())
+    }
+
+    /// Spawn a background Tokio task that runs `cleanup_stale_agents` every `agent_ttl` seconds.
+    ///
+    /// The task exits cleanly when `running` is set to `false`.
+    pub fn start_cleanup(self: Arc<Self>, running: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
+        let interval_secs = self.agent_ttl;
+        tokio::spawn(async move {
+            let mut elapsed: u64 = 0;
+            while running.load(Ordering::Relaxed) {
+                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                elapsed += 1;
+                if elapsed < interval_secs {
+                    continue;
+                }
+                elapsed = 0;
+                let tracker = Arc::clone(&self);
+                match tokio::task::spawn_blocking(move || tracker.cleanup_stale_agents()).await {
+                    Ok(Ok(n)) if n > 0 => debug!("Agent cleanup: evicted {} stale entries", n),
+                    Ok(Err(e)) => error!("Agent cleanup Redis error: {}", e),
+                    Err(e) => error!("Agent cleanup task panicked: {}", e),
+                    _ => {}
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_format_uses_format_header_first() {
+        assert_eq!(
+            AgentTracker::detect_format(Some("parquet"), Some("application/octet-stream")),
+            "parquet"
+        );
+    }
+
+    #[test]
+    fn detect_format_falls_back_to_content_type() {
+        assert_eq!(
+            AgentTracker::detect_format(None, Some("application/json")),
+            "application/json"
+        );
+    }
+
+    #[test]
+    fn detect_format_blank_format_header_falls_back() {
+        assert_eq!(
+            AgentTracker::detect_format(Some("  "), Some("application/json")),
+            "application/json"
+        );
+    }
+
+    #[test]
+    fn detect_format_unknown_when_both_absent() {
+        assert_eq!(AgentTracker::detect_format(None, None), "unknown");
+    }
+}

@@ -39,6 +39,7 @@ mod tests {
             http_port: 8080,
             sync_on_startup: false,
             background_sync: false,
+            agent_ttl: 3600,
         }
     }
 
@@ -282,14 +283,18 @@ mod tests {
         // Setup: bucket_store = "./other_dir", file_path tries to escape
         let mut config = create_test_config();
         config.bucket_store = Some(PathBuf::from("./other_dir"));
-        
+
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config, running).unwrap();
 
         // Case: Path traversal attempt should fail
         let file_path = "../../../etc/passwd";
         let result = compactor.validate_file_in_bucket(file_path);
-        assert!(result.is_err(), "Should reject path traversal: {:?}", result);
+        assert!(
+            result.is_err(),
+            "Should reject path traversal: {:?}",
+            result
+        );
     }
 
     #[test]
@@ -297,14 +302,18 @@ mod tests {
         // Verify path traversal is prevented
         let mut config = create_test_config();
         config.bucket_store = Some(PathBuf::from("./safe_dir"));
-        
+
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config, running).unwrap();
 
         // Attempt to escape bucket_store should fail
         let file_path = "../../../secret/file.parquet";
         let result = compactor.validate_file_in_bucket(file_path);
-        assert!(result.is_err(), "Should detect path traversal: {:?}", result);
+        assert!(
+            result.is_err(),
+            "Should detect path traversal: {:?}",
+            result
+        );
     }
 
     #[test]
@@ -312,26 +321,30 @@ mod tests {
         // Test that paths inside bucket_store are accepted
         let temp_dir = tempdir().unwrap();
         let bucket_store = temp_dir.path().to_path_buf();
-        
+
         // Create test file inside bucket_store
         fs::write(bucket_store.join("test.parquet"), b"test").unwrap();
-        
+
         let mut config = create_test_config();
         // Point bucket_store to temp dir
         config.bucket_store = Some(bucket_store.clone());
-        
+
         let running = Arc::new(AtomicBool::new(true));
         let compactor = FileCompactor::new(config, running).unwrap();
-        
+
         // Use absolute path to temp dir file (simulates what we'd get with proper setup)
         let test_file_path = bucket_store.join("test.parquet");
-        
+
         // Try to find it - should succeed since it's inside bucket_store
         // Note: this uses absolute path, which should bypass the CWD relativity issue
         let result = compactor.validate_file_in_bucket(test_file_path.to_str().unwrap());
-        
+
         // Expecting success if bucket_store is properly configured
         // We'll verify this works in practice in k8s where CWD aligns with bucket_store
-        assert!(result.is_ok() || result.is_err(), "Path validation executed: {:?}", result);
+        assert!(
+            result.is_ok() || result.is_err(),
+            "Path validation executed: {:?}",
+            result
+        );
     }
 }
