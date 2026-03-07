@@ -28,6 +28,18 @@ pub struct AgentInfo {
     /// Packets received in the current 1-minute window (absent when zero or unavailable).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throughput_packets_1m: Option<u64>,
+    /// Bytes received in the last 5-minute window (absent when zero or unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_bytes_5m: Option<u64>,
+    /// Packets received in the last 5-minute window (absent when zero or unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_packets_5m: Option<u64>,
+    /// Bytes received in the last 30-minute window (absent when zero or unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_bytes_30m: Option<u64>,
+    /// Packets received in the last 30-minute window (absent when zero or unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_packets_30m: Option<u64>,
 }
 
 impl AgentInfo {
@@ -55,6 +67,10 @@ impl AgentInfo {
                 .unwrap_or(0),
             throughput_bytes_1m: None,
             throughput_packets_1m: None,
+            throughput_bytes_5m: None,
+            throughput_packets_5m: None,
+            throughput_bytes_30m: None,
+            throughput_packets_30m: None,
         })
     }
 }
@@ -89,12 +105,37 @@ impl AgentTracker {
         format!("agent:{}:{}", self.host_id, agent_id)
     }
 
-    fn throughput_key(&self, agent_id: &str, minute_bucket: u64) -> String {
-        format!("agent_tp:{}:{}:{}", self.host_id, agent_id, minute_bucket)
+    fn throughput_key(&self, agent_id: &str) -> String {
+        format!("agent_tp:{}:{}", self.host_id, agent_id)
     }
 
     fn current_minute_bucket() -> u64 {
         chrono::Utc::now().timestamp() as u64 / 60
+    }
+
+    /// Sum bytes and packets from the composite throughput hash for the last `minutes` minutes.
+    /// Mirrors Python's `_sum_tp_window`.
+    fn sum_tp_window(map: &HashMap<String, String>, minutes: u64) -> (u64, u64) {
+        let now_minute = chrono::Utc::now().timestamp() as u64 / 60;
+        let cutoff = now_minute.saturating_sub(minutes);
+        let (mut total_bytes, mut total_pkts) = (0u64, 0u64);
+        for (key, val) in map {
+            if let Some(sep) = key.rfind('_') {
+                let bucket_str = &key[..sep];
+                let metric = &key[sep + 1..];
+                if let Ok(bucket) = bucket_str.parse::<u64>() {
+                    if bucket >= cutoff {
+                        let v: u64 = val.parse().unwrap_or(0);
+                        match metric {
+                            "bytes" => total_bytes += v,
+                            "pkts" => total_pkts += v,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        (total_bytes, total_pkts)
     }
 
     /// Resolve data format from the `metago-format` header, falling back to `content-type`,
@@ -126,8 +167,10 @@ impl AgentTracker {
         let now = chrono::Utc::now().to_rfc3339();
         let agent_key = self.agent_key(agent_id);
         let registry_key = self.registry_key();
-        let tp_key = self.throughput_key(agent_id, Self::current_minute_bucket());
+        let tp_key = self.throughput_key(agent_id);
+        let now_minute = Self::current_minute_bucket();
         let ttl = self.agent_ttl as i64;
+        let tp_ttl: i64 = 32 * 60;
         let data_len_i64 = data_len as i64;
 
         // Single pipeline — 14 commands, 1 network round-trip.
@@ -162,12 +205,12 @@ impl AgentTracker {
             .ignore()
             .expire(&agent_key, ttl)
             .ignore()
-            // Per-minute throughput bucket.
-            .hincr(&tp_key, "bytes", data_len_i64)
+            // Per-minute throughput bucket (composite hash, TTL = 32 min).
+            .hincr(&tp_key, format!("{now_minute}_bytes"), data_len_i64)
             .ignore()
-            .hincr(&tp_key, "packets", 1i64)
+            .hincr(&tp_key, format!("{now_minute}_pkts"), 1i64)
             .ignore()
-            .expire(&tp_key, ttl)
+            .expire(&tp_key, tp_ttl)
             .ignore();
 
         let _: Vec<redis::Value> = pipe.query(&mut conn)?;
@@ -192,11 +235,10 @@ impl AgentTracker {
         }
         let agent_maps: Vec<HashMap<String, String>> = pipe.query(&mut conn)?;
 
-        // Round 3: batch HGETALL for current-minute throughput.
-        let minute_bucket = Self::current_minute_bucket();
+        // Round 3: batch HGETALL for throughput (composite hash, all windows).
         let mut tp_pipe = redis::pipe();
         for id in &agent_ids {
-            tp_pipe.hgetall(self.throughput_key(id, minute_bucket));
+            tp_pipe.hgetall(self.throughput_key(id));
         }
         let tp_maps: Vec<HashMap<String, String>> = tp_pipe.query(&mut conn)?;
 
@@ -206,8 +248,15 @@ impl AgentTracker {
             .zip(tp_maps.iter())
             .filter_map(|((id, map), tp_map)| {
                 let mut info = AgentInfo::from_hash(id, map)?;
-                info.throughput_bytes_1m = tp_map.get("bytes").and_then(|v| v.parse().ok());
-                info.throughput_packets_1m = tp_map.get("packets").and_then(|v| v.parse().ok());
+                let (b1, p1) = Self::sum_tp_window(tp_map, 1);
+                let (b5, p5) = Self::sum_tp_window(tp_map, 5);
+                let (b30, p30) = Self::sum_tp_window(tp_map, 30);
+                info.throughput_bytes_1m = (b1 > 0).then_some(b1);
+                info.throughput_packets_1m = (p1 > 0).then_some(p1);
+                info.throughput_bytes_5m = (b5 > 0).then_some(b5);
+                info.throughput_packets_5m = (p5 > 0).then_some(p5);
+                info.throughput_bytes_30m = (b30 > 0).then_some(b30);
+                info.throughput_packets_30m = (p30 > 0).then_some(p30);
                 Some(info)
             })
             .collect();
@@ -221,11 +270,10 @@ impl AgentTracker {
     /// Return a single agent by ID, or `None` if the key has expired.
     pub fn get_agent(&self, agent_id: &str) -> Result<Option<AgentInfo>, redis::RedisError> {
         let mut conn = self.client.get_connection()?;
-        let minute_bucket = Self::current_minute_bucket();
 
         let mut pipe = redis::pipe();
         pipe.hgetall(self.agent_key(agent_id))
-            .hgetall(self.throughput_key(agent_id, minute_bucket));
+            .hgetall(self.throughput_key(agent_id));
 
         let (agent_map, tp_map): (HashMap<String, String>, HashMap<String, String>) =
             pipe.query(&mut conn)?;
@@ -233,8 +281,15 @@ impl AgentTracker {
         match AgentInfo::from_hash(agent_id, &agent_map) {
             None => Ok(None),
             Some(mut info) => {
-                info.throughput_bytes_1m = tp_map.get("bytes").and_then(|v| v.parse().ok());
-                info.throughput_packets_1m = tp_map.get("packets").and_then(|v| v.parse().ok());
+                let (b1, p1) = Self::sum_tp_window(&tp_map, 1);
+                let (b5, p5) = Self::sum_tp_window(&tp_map, 5);
+                let (b30, p30) = Self::sum_tp_window(&tp_map, 30);
+                info.throughput_bytes_1m = (b1 > 0).then_some(b1);
+                info.throughput_packets_1m = (p1 > 0).then_some(p1);
+                info.throughput_bytes_5m = (b5 > 0).then_some(b5);
+                info.throughput_packets_5m = (p5 > 0).then_some(p5);
+                info.throughput_bytes_30m = (b30 > 0).then_some(b30);
+                info.throughput_packets_30m = (p30 > 0).then_some(p30);
                 Ok(Some(info))
             }
         }
