@@ -25,7 +25,7 @@ async fn test_health_endpoint() {
     // Create a test server with the health handler
     let app = Router::new().route("/health", get(health_handler));
 
-    let server = TestServer::new(app).unwrap();
+    let server = TestServer::new(app);
 
     // Test the health endpoint
     let response = server.get("/health").await;
@@ -43,7 +43,7 @@ async fn test_memory_endpoint() {
     // Create a test server with the memory handler
     let app = Router::new().route("/memory", get(memory_handler));
 
-    let server = TestServer::new(app).unwrap();
+    let server = TestServer::new(app);
 
     // Test the memory endpoint
     let response = server.get("/memory").await;
@@ -75,7 +75,7 @@ async fn test_ready_endpoint_redis_connected() {
             agent_tracker: None,
         });
 
-    let server = TestServer::new(app).unwrap();
+    let server = TestServer::new(app);
 
     // Test the ready endpoint
     let response = server.get("/ready").await;
@@ -101,7 +101,7 @@ async fn test_index_endpoint_success() {
             agent_tracker: None,
         });
 
-    let server = TestServer::new(app).unwrap();
+    let server = TestServer::new(app);
 
     // Test data to send
     let test_data = b"Hello, World!";
@@ -135,7 +135,7 @@ async fn test_index_endpoint_with_headers() {
             agent_tracker: None,
         });
 
-    let server = TestServer::new(app).unwrap();
+    let server = TestServer::new(app);
 
     // Test data to send
     let test_data = b"test data for indexing";
@@ -174,7 +174,7 @@ async fn test_index_endpoint_empty_body() {
             agent_tracker: None,
         });
 
-    let server = TestServer::new(app).unwrap();
+    let server = TestServer::new(app);
 
     // Test with empty body
     let response = server
@@ -204,7 +204,7 @@ async fn test_endpoints_not_found() {
             agent_tracker: None,
         });
 
-    let server = TestServer::new(app).unwrap();
+    let server = TestServer::new(app);
 
     // Test non-existent endpoint
     let response = server.get("/nonexistent").await;
@@ -227,7 +227,7 @@ async fn test_compact_endpoint_no_compactor() {
             agent_tracker: None,
         });
 
-    let server = TestServer::new(app).unwrap();
+    let server = TestServer::new(app);
 
     // Test compact endpoint when no compactor is available
     let response = server.post("/compact").await;

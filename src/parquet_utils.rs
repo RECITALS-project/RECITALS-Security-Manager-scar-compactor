@@ -348,7 +348,7 @@ pub async fn merge_parquet_files(
 
     let writer_props = WriterProperties::builder()
         .set_write_batch_size(write_batch_size)
-        .set_max_row_group_size(target_rows_per_group) // Row group size in NUMBER OF ROWS
+        .set_max_row_group_row_count(Some(target_rows_per_group)) // Row group size in NUMBER OF ROWS
         .set_compression(parquet::basic::Compression::SNAPPY)
         .set_key_value_metadata(Some(metadata))
         .build();
