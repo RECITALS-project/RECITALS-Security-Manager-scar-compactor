@@ -13,6 +13,14 @@ use utoipa::ToSchema;
 
 use crate::agent_tracker::{AgentInfo, AgentTracker};
 
+fn or_header<'a>(h: &'a HeaderMap, pref: &str, fb: &str) -> Option<&'a str> {
+    h.get(fb).or_else(|| h.get(pref)).and_then(|v| v.to_str().ok())
+}
+
+fn or_header_def(h: &HeaderMap, pref: &str, fb: &str, def: &str) -> String {
+    or_header(h, pref, fb).map(|s| s.to_string()).unwrap_or_else(|| def.to_string())
+}
+
 #[cfg_attr(test, mockall::automock)]
 pub trait RedisOps: Send + Sync {
     fn lpush(&mut self, channel: &str, data: &[u8]) -> Result<i32, redis::RedisError>;
@@ -162,24 +170,19 @@ pub async fn index_handler(
         .unwrap_or("unknown")
         .to_string();
     let data_format = AgentTracker::detect_format(
-        headers.get("metago-format").and_then(|v| v.to_str().ok()),
+        or_header(&headers, "x-agent-format", "metago-format"),
         headers.get("content-type").and_then(|v| v.to_str().ok()),
     );
-    let timezone = headers
-        .get("metago-timezone")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-    let locale = headers
-        .get("metago-locale")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
+    let timezone = or_header_def(&headers, "x-agent-timezone", "metago-timezone", "unknown");
+    let locale = or_header_def(&headers, "x-agent-locale", "metago-locale", "unknown");
     let source_port = headers
         .get("x-forwarded-port")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown")
         .to_string();
+    let hostname = or_header_def(&headers, "x-agent-hostname", "metago-host", "");
+    let agent_os = or_header_def(&headers, "x-agent-os", "metago-os", "");
+    let agent_arch = or_header_def(&headers, "x-agent-arch", "metago-architecture", "");
 
     // Push data to Redis
     match state.redis_ops.lock() {
@@ -217,6 +220,9 @@ pub async fn index_handler(
                     &locale,
                     &source_ip,
                     &source_port,
+                    &hostname,
+                    &agent_os,
+                    &agent_arch,
                     data_len,
                 )
             })

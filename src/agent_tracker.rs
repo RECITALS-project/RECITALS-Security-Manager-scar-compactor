@@ -20,6 +20,9 @@ pub struct AgentInfo {
     pub locale: String,
     pub source_ip: String,
     pub source_port: String,
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
     pub total_bytes: u64,
     pub total_packets: u64,
     /// Bytes received in the current 1-minute window (absent when zero or unavailable).
@@ -57,6 +60,9 @@ impl AgentInfo {
             locale: map.get("locale").cloned().unwrap_or_default(),
             source_ip: map.get("source_ip").cloned().unwrap_or_default(),
             source_port: map.get("source_port").cloned().unwrap_or_default(),
+            hostname: map.get("hostname").cloned().unwrap_or_default(),
+            os: map.get("os").cloned().unwrap_or_default(),
+            arch: map.get("arch").cloned().unwrap_or_default(),
             total_bytes: map
                 .get("total_bytes")
                 .and_then(|v| v.parse().ok())
@@ -140,7 +146,7 @@ impl AgentTracker {
 
     /// Resolve data format from the `metago-format` header, falling back to `content-type`,
     /// then `"unknown"`.
-    pub fn detect_format(format_header: Option<&str>, content_type_header: Option<&str>) -> String {
+    pub fn detect_format<'a>(format_header: Option<&'a str>, content_type_header: Option<&'a str>) -> String {
         format_header
             .filter(|s| !s.trim().is_empty())
             .or_else(|| content_type_header.filter(|s| !s.trim().is_empty()))
@@ -161,6 +167,9 @@ impl AgentTracker {
         locale: &str,
         source_ip: &str,
         source_port: &str,
+        hostname: &str,
+        os: &str,
+        arch: &str,
         data_len: usize,
     ) -> Result<(), redis::RedisError> {
         let mut conn = self.client.get_connection()?;
@@ -197,6 +206,12 @@ impl AgentTracker {
             .hset(&agent_key, "source_ip", source_ip)
             .ignore()
             .hset(&agent_key, "source_port", source_port)
+            .ignore()
+            .hset(&agent_key, "hostname", hostname)
+            .ignore()
+            .hset(&agent_key, "os", os)
+            .ignore()
+            .hset(&agent_key, "arch", arch)
             .ignore()
             // Accumulate counters.
             .hincr(&agent_key, "total_bytes", data_len_i64)
