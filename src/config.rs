@@ -31,6 +31,11 @@ pub struct CompactorConfig {
     // HTTP server configuration
     pub http_port: u16,
 
+    // Agent tracking configuration
+    /// TTL in seconds for agent registry keys. Agents that stop sending data are evicted after
+    /// this period. Defaults to 3600 (1 hour).
+    pub agent_ttl: u64,
+
     // New compactor section - these fields are for future use and configuration file compatibility
     #[allow(dead_code)]
     pub sync_on_startup: bool,
@@ -62,6 +67,7 @@ impl Default for CompactorConfig {
             timeout_seconds: 600,          // 10 minutes
             bucket_schema_cache_ttl: 3600, // 1 hour
             http_port: 8080,               // Default HTTP server port
+            agent_ttl: 3600,               // 1 hour
         }
     }
 }
@@ -196,6 +202,9 @@ pub fn load_config(config_path: Option<&str>) -> anyhow::Result<CompactorConfig>
                 }
                 "http_port" => {
                     config.http_port = value.parse::<u16>()?;
+                }
+                "agent_ttl" => {
+                    config.agent_ttl = value.parse::<u64>()?;
                 }
                 // Note: data_directory is deprecated, use bucket_store instead
                 _ => {

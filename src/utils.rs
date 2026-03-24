@@ -8,7 +8,11 @@ use std::time::Duration;
 /// * `duration` - The total duration to sleep
 /// * `running` - AtomicBool flag to check for shutdown signals
 /// * `check_interval` - How frequently to check the shutdown flag (default: 100ms)
-pub async fn sleep_chunks(duration: Duration, running: &AtomicBool, check_interval: Option<Duration>) {
+pub async fn sleep_chunks(
+    duration: Duration,
+    running: &AtomicBool,
+    check_interval: Option<Duration>,
+) {
     let check_interval = check_interval.unwrap_or_else(|| Duration::from_millis(100));
     use std::time::SystemTime;
     let deadline = SystemTime::now() + duration;

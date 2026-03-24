@@ -1,9 +1,9 @@
-use compactor::parquet_utils::*;
+use anyhow::Result;
 use arrow::array::{Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use compactor::parquet_utils::*;
 use std::sync::Arc;
-use anyhow::Result;
 
 #[cfg(test)]
 mod tests {

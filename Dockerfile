@@ -11,7 +11,6 @@ RUN cargo build --release --features jemalloc
 # Runtime stage
 FROM debian:bookworm-slim
 
-
 # Create app directory
 RUN mkdir -p /app
 
@@ -20,6 +19,13 @@ COPY --from=builder /usr/src/app/target/release/compactor /app/compactor
 
 # Copy the configuration file
 COPY config.toml /app/config.toml
+
+# Add non-root user and group
+RUN groupadd -g 10001 appgroup && useradd -u 10001 -g appgroup -s /usr/sbin/nologin appuser
+
+# Set proper permissions
+RUN chown -R appuser:appgroup /app
+USER appuser
 
 # Set working directory
 WORKDIR /app

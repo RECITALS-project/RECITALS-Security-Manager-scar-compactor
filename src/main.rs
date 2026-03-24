@@ -1,14 +1,15 @@
-mod config;
-mod timestamp;
-mod redis_client;
-mod parquet_utils;
-mod compactor;
-mod memory_monitor;
-mod utils;
+mod agent_tracker;
 mod bucket_info_store;
-mod model;
-mod rwlock;
+mod compactor;
+mod config;
 mod http_handlers;
+mod memory_monitor;
+mod model;
+mod parquet_utils;
+mod redis_client;
+mod rwlock;
+mod timestamp;
+mod utils;
 
 // Use jemalloc as global allocator when feature is enabled
 #[cfg(feature = "jemalloc")]
@@ -25,22 +26,22 @@ use axum::{
 };
 use clap::{Arg, Command};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tracing::info;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
-use crate::config::load_config;
-use crate::compactor::FileCompactor;
-use crate::memory_monitor::MemoryMonitor;
 use crate::bucket_info_store::run_bucket_info_store_task;
 use crate::bucket_info_store::run_initial_sync;
+use crate::compactor::FileCompactor;
+use crate::config::load_config;
 use crate::http_handlers::{
-    AppState, health_handler, index_handler, ready_handler, version_handler, 
-    memory_handler, compact_handler, RealRedisOps,
-    HealthResponse, ReadyResponse, VersionResponse, CompactResponse,
+    agent_handler, agents_handler, compact_handler, health_handler, index_handler, memory_handler,
+    ready_handler, version_handler, AgentDetailResponse, AgentListResponse, AppState,
+    CompactResponse, HealthResponse, ReadyResponse, RealRedisOps, VersionResponse,
 };
+use crate::memory_monitor::MemoryMonitor;
 use std::sync::Mutex;
 
 #[derive(OpenApi)]
@@ -52,15 +53,22 @@ use std::sync::Mutex;
         http_handlers::memory_handler,
         http_handlers::compact_handler,
         http_handlers::index_handler,
+        http_handlers::agents_handler,
+        http_handlers::agent_handler,
     ),
     components(
-        schemas(HealthResponse, ReadyResponse, VersionResponse, CompactResponse)
+        schemas(
+            HealthResponse, ReadyResponse, VersionResponse, CompactResponse,
+            AgentListResponse, AgentDetailResponse,
+            agent_tracker::AgentInfo,
+        )
     ),
     tags(
         (name = "health", description = "Health and readiness endpoints"),
         (name = "info", description = "Service information endpoints"),
         (name = "operations", description = "Compaction operations"),
-        (name = "data", description = "Data ingestion endpoints")
+        (name = "data", description = "Data ingestion endpoints"),
+        (name = "agents", description = "Connected agent registry")
     ),
     info(
         title = "Compactor API",
@@ -76,11 +84,26 @@ async fn run_http_server(
     http_addr: SocketAddr,
     running: Arc<AtomicBool>,
     compactor: Option<Arc<FileCompactor>>,
+    host_id: String,
+    agent_ttl: u64,
 ) -> Result<()> {
     let client = redis::Client::open(redis_url.as_str())?;
     let redis_ops = Arc::new(Mutex::new(RealRedisOps { client }));
-    let state = AppState { redis_ops, compactor: compactor.clone() };
-    
+
+    let agent_client = redis::Client::open(redis_url.as_str())?;
+    let agent_tracker = Arc::new(crate::agent_tracker::AgentTracker::new(
+        agent_client,
+        host_id,
+        agent_ttl,
+    ));
+    let cleanup_handle = Arc::clone(&agent_tracker).start_cleanup(running.clone());
+
+    let state = AppState {
+        redis_ops,
+        compactor: compactor.clone(),
+        agent_tracker: Some(agent_tracker),
+    };
+
     let app = Router::new()
         .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
         .route("/index", post(index_handler))
@@ -88,14 +111,16 @@ async fn run_http_server(
         .route("/ready", get(ready_handler))
         .route("/version", get(version_handler))
         .route("/memory", get(memory_handler))
-        .route("/compact", post(compact_handler)) 
+        .route("/compact", post(compact_handler))
+        .route("/agents", get(agents_handler))
+        .route("/agents/{agent_id}", get(agent_handler))
         .with_state(state);
-    
+
     info!("HTTP server listening on {}", http_addr);
     info!("Swagger UI available at http://{}/docs", http_addr);
-    
+
     let listener = tokio::net::TcpListener::bind(http_addr).await?;
-    
+
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             while running.load(Ordering::Relaxed) {
@@ -104,7 +129,8 @@ async fn run_http_server(
             info!("HTTP server shutting down...");
         })
         .await?;
-    
+
+    cleanup_handle.await.ok();
     Ok(())
 }
 
@@ -118,44 +144,44 @@ async fn main() -> Result<()> {
                 .short('c')
                 .long("config")
                 .value_name("FILE")
-                .help("Sets a custom config file (TOML file)")
+                .help("Sets a custom config file (TOML file)"),
         )
         .arg(
             Arg::new("bucket-store")
                 .short('b')
                 .long("bucket-store")
                 .value_name("DIR")
-                .help("Sets the bucket store directory")
+                .help("Sets the bucket store directory"),
         )
         .arg(
             Arg::new("redis-url")
                 .short('r')
                 .long("redis-url")
                 .value_name("URL")
-                .help("Sets the Redis URL")
+                .help("Sets the Redis URL"),
         )
         .arg(
             Arg::new("log-level")
                 .short('l')
                 .long("log-level")
                 .value_name("LEVEL")
-                .help("Sets the log level (DEBUG, INFO, WARN, ERROR)")
+                .help("Sets the log level (DEBUG, INFO, WARN, ERROR)"),
         )
         .arg(
             Arg::new("local-only")
                 .long("local-only")
                 .help("Use only local file scanner, skip Redis connection")
-                .action(clap::ArgAction::SetTrue)
+                .action(clap::ArgAction::SetTrue),
         )
-         .arg(
-             Arg::new("http-port")
-                 .long("http-port")
-                 .value_name("PORT")
-                 .help("HTTP server port (config file default: 8080, set to 0 to disable)")
-                 .num_args(0..=1)
-                 .require_equals(true)
-         )
-         .get_matches();
+        .arg(
+            Arg::new("http-port")
+                .long("http-port")
+                .value_name("PORT")
+                .help("HTTP server port (config file default: 8080, set to 0 to disable)")
+                .num_args(0..=1)
+                .require_equals(true),
+        )
+        .get_matches();
 
     // Load configuration first
     let config_path = matches.get_one::<String>("config");
@@ -176,17 +202,17 @@ async fn main() -> Result<()> {
         config.redis_url = Some(redis_url.clone());
     }
 
-     // If the ENV variable `HOST_ID` is set, use it as the host ID
-     if let Ok(host_id) = std::env::var("HOST_ID") {
-         config.host_id = host_id;
-     }
+    // If the ENV variable `HOST_ID` is set, use it as the host ID
+    if let Ok(host_id) = std::env::var("HOST_ID") {
+        config.host_id = host_id;
+    }
 
-     // Override http_port only if explicitly provided via command line
-     if let Some(http_port_str) = matches.get_one::<String>("http-port") {
-         if let Ok(port) = http_port_str.parse::<u16>() {
-             config.http_port = port;
-         }
-     }
+    // Override http_port only if explicitly provided via command line
+    if let Some(http_port_str) = matches.get_one::<String>("http-port") {
+        if let Ok(port) = http_port_str.parse::<u16>() {
+            config.http_port = port;
+        }
+    }
 
     if matches.get_flag("local-only") {
         config.local_only = true;
@@ -224,7 +250,9 @@ async fn main() -> Result<()> {
     let running_clone = running.clone();
 
     tokio::spawn(async move {
-        tokio::signal::ctrl_c().await.expect("Failed to listen for ctrl+c");
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Failed to listen for ctrl+c");
         info!("Received shutdown signal");
         running_clone.store(false, Ordering::Relaxed);
     });
@@ -232,16 +260,18 @@ async fn main() -> Result<()> {
     // Create the compactor (no Mutex needed; internal atomic lock coordinates tasks)
     let compactor = Arc::new(FileCompactor::new(config.clone(), running.clone())?);
 
-    // First run the initial sync task (only if Redis is configured and startup sync is enabled)
-    // This ensures Redis is properly populated before any background tasks start
+    // Run initial sync task in background (if enabled) - don't block HTTP startup
     if config.redis_url.is_some() && config.enable_startup_sync {
-        info!("🔄 Starting initial sync task...");
+        info!("🔄 Starting initial sync task in background...");
         let config_clone = config.clone();
         let running_clone = running.clone();
-        if let Err(e) = run_initial_sync(config_clone, running_clone).await {
-            tracing::error!("Initial sync task failed: {}", e);
-        }
-        info!("✅ Initial sync completed, starting background tasks...");
+        tokio::spawn(async move {
+            if let Err(e) = run_initial_sync(config_clone, running_clone).await {
+                tracing::error!("Background initial sync task failed: {}", e);
+            } else {
+                tracing::info!("✅ Background initial sync completed.");
+            }
+        });
     }
 
     // Create and start the memory monitor
@@ -282,32 +312,43 @@ async fn main() -> Result<()> {
         memory_monitor.start_monitoring().await;
     });
 
-     // Determine HTTP port: command line argument takes precedence, then config file, then default
-     let http_port = if let Some(http_port_str) = matches.get_one::<String>("http-port") {
-         http_port_str.parse::<u16>()?
-     } else {
-         config.http_port
-     };
+    // Determine HTTP port: command line argument takes precedence, then config file, then default
+    let http_port = if let Some(http_port_str) = matches.get_one::<String>("http-port") {
+        http_port_str.parse::<u16>()?
+    } else {
+        config.http_port
+    };
 
-     // Run the HTTP server task (if enabled)
-     let http_server_task = if http_port > 0 {
-         if let Some(redis_url) = &config.redis_url {
-             let http_addr = SocketAddr::from(([0, 0, 0, 0], http_port));
-             let redis_url_clone = redis_url.clone();
-             let running_clone = running.clone();
-             Some(tokio::spawn(async move {
-                 if let Err(e) = run_http_server(redis_url_clone, http_addr, running_clone, Some(compactor.clone())).await {
-                     tracing::error!("HTTP server task failed: {}", e);
-                 }
-             }))
-         } else {
-             tracing::error!("HTTP server requires Redis to be configured");
-             None
-         }
-     } else {
-         info!("HTTP server disabled (port set to 0)");
-         None
-     };
+    // Run the HTTP server task (if enabled)
+    let http_server_task = if http_port > 0 {
+        if let Some(redis_url) = &config.redis_url {
+            let http_addr = SocketAddr::from(([0, 0, 0, 0], http_port));
+            let redis_url_clone = redis_url.clone();
+            let running_clone = running.clone();
+            let host_id_clone = config.host_id.clone();
+            let agent_ttl = config.agent_ttl;
+            Some(tokio::spawn(async move {
+                if let Err(e) = run_http_server(
+                    redis_url_clone,
+                    http_addr,
+                    running_clone,
+                    Some(compactor.clone()),
+                    host_id_clone,
+                    agent_ttl,
+                )
+                .await
+                {
+                    tracing::error!("HTTP server task failed: {}", e);
+                }
+            }))
+        } else {
+            tracing::error!("HTTP server requires Redis to be configured");
+            None
+        }
+    } else {
+        info!("HTTP server disabled (port set to 0)");
+        None
+    };
 
     // Wait for shutdown signal
     while running.load(Ordering::Relaxed) {
@@ -315,40 +356,86 @@ async fn main() -> Result<()> {
     }
 
     info!("Shutting down compactor...");
-    
+
     // Wait for all tasks to finish with shorter timeout since they're more responsive now
     let join_future = async move {
         match (bucket_info_task, http_server_task) {
             (Some(bucket_task), Some(http_task)) => {
-                let (short_compactor_result, compactor_result, monitor_result, bucket_result, http_result) = 
-                    tokio::join!(short_compactor_task, compactor_task, memory_monitor_task, bucket_task, http_task);
-                (short_compactor_result, compactor_result, monitor_result, Some(bucket_result), Some(http_result))
+                let (
+                    short_compactor_result,
+                    compactor_result,
+                    monitor_result,
+                    bucket_result,
+                    http_result,
+                ) = tokio::join!(
+                    short_compactor_task,
+                    compactor_task,
+                    memory_monitor_task,
+                    bucket_task,
+                    http_task
+                );
+                (
+                    short_compactor_result,
+                    compactor_result,
+                    monitor_result,
+                    Some(bucket_result),
+                    Some(http_result),
+                )
             }
             (Some(bucket_task), None) => {
-                let (short_compactor_result, compactor_result, monitor_result, bucket_result) = 
-                    tokio::join!(short_compactor_task, compactor_task, memory_monitor_task, bucket_task);
-                (short_compactor_result, compactor_result, monitor_result, Some(bucket_result), None)
+                let (short_compactor_result, compactor_result, monitor_result, bucket_result) = tokio::join!(
+                    short_compactor_task,
+                    compactor_task,
+                    memory_monitor_task,
+                    bucket_task
+                );
+                (
+                    short_compactor_result,
+                    compactor_result,
+                    monitor_result,
+                    Some(bucket_result),
+                    None,
+                )
             }
             (None, Some(http_task)) => {
-                let (short_compactor_result, compactor_result, monitor_result, http_result) = 
-                    tokio::join!(short_compactor_task, compactor_task, memory_monitor_task, http_task);
-                (short_compactor_result, compactor_result, monitor_result, None, Some(http_result))
+                let (short_compactor_result, compactor_result, monitor_result, http_result) = tokio::join!(
+                    short_compactor_task,
+                    compactor_task,
+                    memory_monitor_task,
+                    http_task
+                );
+                (
+                    short_compactor_result,
+                    compactor_result,
+                    monitor_result,
+                    None,
+                    Some(http_result),
+                )
             }
             (None, None) => {
-                let (short_compactor_result, compactor_result, monitor_result) = 
+                let (short_compactor_result, compactor_result, monitor_result) =
                     tokio::join!(short_compactor_task, compactor_task, memory_monitor_task);
-                (short_compactor_result, compactor_result, monitor_result, None, None)
+                (
+                    short_compactor_result,
+                    compactor_result,
+                    monitor_result,
+                    None,
+                    None,
+                )
             }
         }
     };
-    
-    let timeout = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        join_future
-    ).await;
+
+    let timeout = tokio::time::timeout(tokio::time::Duration::from_secs(5), join_future).await;
 
     match timeout {
-        Ok((short_compactor_result, compactor_result, monitor_result, bucket_result, http_result)) => {
+        Ok((
+            short_compactor_result,
+            compactor_result,
+            monitor_result,
+            bucket_result,
+            http_result,
+        )) => {
             if let Err(e) = short_compactor_result {
                 tracing::error!("Short compaction task panicked: {}", e);
             }

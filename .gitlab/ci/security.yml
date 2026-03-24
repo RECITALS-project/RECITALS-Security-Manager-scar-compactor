@@ -1,0 +1,64 @@
+variables:
+  PUBLIC_REGISTRY_IMAGE: dregistry.pdmfc.com/pdm/ci-security
+
+.security-job-template:
+  stage: security
+  tags:
+    - itrust6g-docker
+  artifacts:
+    when: always
+    expire_in: 1 week
+
+.semgrep-template:
+  extends: .security-job-template
+  image: $PUBLIC_REGISTRY_IMAGE:semgrep
+  artifacts:
+    reports:
+      sast: $REPORT_FILE
+    paths:
+      - $REPORT_FILE
+
+.dependency-scan-template:
+  extends: .security-job-template
+  artifacts:
+    reports:
+      sast: $REPORT_FILE
+    paths:
+      - $REPORT_FILE
+
+sql-injection-scan:
+  extends: .semgrep-template
+  script:
+    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR"
+  variables:
+    SCAN_SCRIPT: check_sqli_code
+    REPORT_FILE: sqli_semgrep_$CI_JOB_ID.json
+
+semgrep-sast-scan:
+  extends: .semgrep-template
+  script:
+    - EXCLUDE_RULE="rust.actix.path-traversal.tainted-path.tainted-path"
+    - CONFIG_PATH="$CI_PROJECT_DIR/.semgrep/rules/"
+    - $SCAN_SCRIPT --path "$CI_PROJECT_DIR" --exclude-rule "$EXCLUDE_RULE" --config "$CONFIG_PATH"
+  variables:
+    SCAN_SCRIPT: scan_sast_semgrep
+    REPORT_FILE: sast_semgrep_$CI_JOB_ID.json
+
+cargo-dependency-vulnerability-scan:
+  extends: .dependency-scan-template
+  image: $PUBLIC_REGISTRY_IMAGE:cargo-audit
+  script:
+    - scan_deps_cargo --path "$CI_PROJECT_DIR"
+  variables:
+    REPORT_FILE: deps_cargo_audit_$CI_JOB_ID.json
+
+trivy-dependency-vulnerability-scan:
+  extends: .dependency-scan-template
+  image: $PUBLIC_REGISTRY_IMAGE:trivy
+  script:
+    - EXC_DIR_TARGET="$CI_PROJECT_DIR/target"
+    - EXC_DIR_GIT="$CI_PROJECT_DIR/.git"
+    - EXC_DIR_CARGO="$CI_PROJECT_DIR/.cargo/registry"
+    - scan_deps_trivy --path "$CI_PROJECT_DIR" --skip-dirs "$EXC_DIR_TARGET,$EXC_DIR_GIT,$EXC_DIR_CARGO"
+  variables:
+    REPORT_FILE: deps_trivy_$CI_JOB_ID.json

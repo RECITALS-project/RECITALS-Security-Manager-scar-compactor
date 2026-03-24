@@ -1,15 +1,25 @@
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use redis::Commands;
 use serde::{Deserialize, Serialize};
-use std::{sync::{Arc, Mutex}};
+use std::sync::{Arc, Mutex};
 use sysinfo::System;
 use tracing::debug;
 use utoipa::ToSchema;
+
+use crate::agent_tracker::{AgentInfo, AgentTracker};
+
+fn or_header<'a>(h: &'a HeaderMap, pref: &str, fb: &str) -> Option<&'a str> {
+    h.get(fb).or_else(|| h.get(pref)).and_then(|v| v.to_str().ok())
+}
+
+fn or_header_def(h: &HeaderMap, pref: &str, fb: &str, def: &str) -> String {
+    or_header(h, pref, fb).map(|s| s.to_string()).unwrap_or_else(|| def.to_string())
+}
 
 #[cfg_attr(test, mockall::automock)]
 pub trait RedisOps: Send + Sync {
@@ -17,11 +27,11 @@ pub trait RedisOps: Send + Sync {
     fn ping(&mut self) -> Result<String, redis::RedisError>;
 }
 
-
 #[derive(Clone)]
 pub struct AppState {
     pub redis_ops: Arc<Mutex<dyn RedisOps>>,
     pub compactor: Option<Arc<crate::compactor::FileCompactor>>,
+    pub agent_tracker: Option<Arc<AgentTracker>>,
 }
 
 pub struct RealRedisOps {
@@ -66,6 +76,26 @@ pub struct ReadyResponse {
 pub struct VersionResponse {
     pub version: String,
     pub host_id: String,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct AgentListResponse {
+    pub status: String,
+    pub host_id: String,
+    pub count: usize,
+    pub agents: Vec<AgentInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct AgentDetailResponse {
+    pub status: String,
+    pub host_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -114,7 +144,7 @@ pub async fn index_handler(
         ("metago-source", "source"),
         ("metago-sourcetype", "sourcetype"),
     ];
-    
+
     let selected_headers: Vec<(String, String)> = header_names
         .iter()
         .filter_map(|&(name, alias)| {
@@ -128,11 +158,36 @@ pub async fn index_handler(
     let redis_channel = "input";
     let data_len = body.len();
 
+    // Extract agent-identification headers for tracking.
+    let agent_id = headers
+        .get("metago-agentid")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+    let agent_version = headers
+        .get("metago-agentversion")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+    let data_format = AgentTracker::detect_format(
+        or_header(&headers, "x-agent-format", "metago-format"),
+        headers.get("content-type").and_then(|v| v.to_str().ok()),
+    );
+    let timezone = or_header_def(&headers, "x-agent-timezone", "metago-timezone", "unknown");
+    let locale = or_header_def(&headers, "x-agent-locale", "metago-locale", "unknown");
+    let source_port = headers
+        .get("x-forwarded-port")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+    let hostname = or_header_def(&headers, "x-agent-hostname", "metago-host", "");
+    let agent_os = or_header_def(&headers, "x-agent-os", "metago-os", "");
+    let agent_arch = or_header_def(&headers, "x-agent-arch", "metago-architecture", "");
+
     // Push data to Redis
     match state.redis_ops.lock() {
         Ok(mut redis_ops) => match redis_ops.lpush(redis_channel, &body) {
-            Ok(_) => {
-            }
+            Ok(_) => {}
             Err(e) => {
                 tracing::error!("Failed to publish data to Redis: {}", e);
                 let duration = (chrono::Utc::now() - start_time).num_milliseconds();
@@ -150,6 +205,34 @@ pub async fn index_handler(
                 format!("Failed to lock Redis ops: {}", e),
             );
         }
+    }
+
+    // Fire-and-forget: update agent registry without adding latency to the response.
+    if let Some(tracker) = state.agent_tracker.clone() {
+        let source_ip = source.to_string();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                tracker.upsert_agent(
+                    &agent_id,
+                    &agent_version,
+                    &data_format,
+                    &timezone,
+                    &locale,
+                    &source_ip,
+                    &source_port,
+                    &hostname,
+                    &agent_os,
+                    &agent_arch,
+                    data_len,
+                )
+            })
+            .await;
+            match result {
+                Ok(Err(e)) => tracing::warn!("Agent tracker upsert failed: {}", e),
+                Err(e) => tracing::warn!("Agent tracker task panicked: {}", e),
+                _ => {}
+            }
+        });
     }
 
     let duration = (chrono::Utc::now() - start_time).num_milliseconds();
@@ -203,13 +286,14 @@ pub async fn health_handler() -> impl IntoResponse {
     let duration = chrono::Utc::now() - start_time;
     tracing::info!(
         "/health responded in {:?} - Compactor health check: Memory usage: {:.2} MB.",
-        duration, memory_mb
+        duration,
+        memory_mb
     );
     let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
 
     let response = HealthResponse {
         status: "ok".to_string(),
-        host_id: host_id,
+        host_id,
         description: "Service is healthy".to_string(),
         memory_mb: format!("{:.2}", memory_mb),
     };
@@ -245,7 +329,9 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
                     redis: Some("connected".to_string()),
                     error: None,
                     detail: None,
-                    host_id: Some(std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string())),
+                    host_id: Some(
+                        std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string()),
+                    ),
                 };
 
                 (StatusCode::OK, Json(response))
@@ -257,7 +343,9 @@ pub async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
                     redis: None,
                     error: Some("Redis ping failed".to_string()),
                     detail: Some(format!("{}", e)),
-                    host_id: Some(std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string())),
+                    host_id: Some(
+                        std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string()),
+                    ),
                 };
                 (StatusCode::SERVICE_UNAVAILABLE, Json(response))
             }
@@ -310,10 +398,7 @@ pub async fn memory_handler() -> impl IntoResponse {
     let mut memory_info = mem_info();
 
     let duration = chrono::Utc::now() - start_time;
-    tracing::info!(
-        "/memory responded in {:?} - Memory usage report",
-        duration
-    );
+    tracing::info!("/memory responded in {:?} - Memory usage report", duration);
     let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
     memory_info.insert("host_id".to_string(), host_id);
 
@@ -351,7 +436,10 @@ fn mem_info() -> std::collections::HashMap<String, String> {
                 })
                 .unwrap_or_else(|| {
                     let mut hm = std::collections::HashMap::new();
-                    hm.insert("error".to_string(), "Failed to get process memory info".to_string());
+                    hm.insert(
+                        "error".to_string(),
+                        "Failed to get process memory info".to_string(),
+                    );
                     hm
                 })
         }
@@ -359,7 +447,7 @@ fn mem_info() -> std::collections::HashMap<String, String> {
             let mut hm = std::collections::HashMap::new();
             hm.insert("error".to_string(), "Failed to get current PID".to_string());
             hm
-        },
+        }
     };
     memory_info
 }
@@ -377,7 +465,7 @@ fn mem_info() -> std::collections::HashMap<String, String> {
 )]
 pub async fn compact_handler(State(state): State<AppState>) -> impl IntoResponse {
     let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
-    
+
     if let Some(compactor) = &state.compactor {
         match compactor.trigger_compaction().await {
             Ok(message) => {
@@ -407,6 +495,140 @@ pub async fn compact_handler(State(state): State<AppState>) -> impl IntoResponse
             message: "Compactor not available".to_string(),
             memory_info: None,
         };
-                (StatusCode::SERVICE_UNAVAILABLE, Json(response))
+        (StatusCode::SERVICE_UNAVAILABLE, Json(response))
+    }
+}
+
+// HTTP endpoint handler for GET /agents
+#[utoipa::path(
+    get,
+    path = "/agents",
+    responses(
+        (status = 200, description = "List of all known agents", body = AgentListResponse),
+        (status = 503, description = "Agent tracking not available", body = AgentListResponse)
+    ),
+    tag = "agents"
+)]
+pub async fn agents_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
+
+    if let Some(tracker) = state.agent_tracker {
+        match tokio::task::spawn_blocking(move || tracker.list_agents()).await {
+            Ok(Ok(agents)) => {
+                let count = agents.len();
+                let response = AgentListResponse {
+                    status: "ok".to_string(),
+                    host_id,
+                    count,
+                    agents,
+                    error: None,
+                };
+                (StatusCode::OK, Json(response))
+            }
+            Ok(Err(e)) => {
+                tracing::error!("Failed to list agents: {}", e);
+                let response = AgentListResponse {
+                    status: "error".to_string(),
+                    host_id,
+                    count: 0,
+                    agents: vec![],
+                    error: Some(e.to_string()),
+                };
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
+            }
+            Err(e) => {
+                tracing::error!("Agent list task panicked: {}", e);
+                let response = AgentListResponse {
+                    status: "error".to_string(),
+                    host_id,
+                    count: 0,
+                    agents: vec![],
+                    error: Some(e.to_string()),
+                };
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
+            }
+        }
+    } else {
+        let response = AgentListResponse {
+            status: "error".to_string(),
+            host_id,
+            count: 0,
+            agents: vec![],
+            error: Some("Agent tracking not available".to_string()),
+        };
+        (StatusCode::SERVICE_UNAVAILABLE, Json(response))
+    }
+}
+
+// HTTP endpoint handler for GET /agents/{agent_id}
+#[utoipa::path(
+    get,
+    path = "/agents/{agent_id}",
+    params(
+        ("agent_id" = String, Path, description = "Agent identifier (value of metago-agentid header)")
+    ),
+    responses(
+        (status = 200, description = "Agent details", body = AgentDetailResponse),
+        (status = 404, description = "Agent not found or TTL expired", body = AgentDetailResponse),
+        (status = 503, description = "Agent tracking not available", body = AgentDetailResponse)
+    ),
+    tag = "agents"
+)]
+pub async fn agent_handler(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> impl IntoResponse {
+    let host_id = std::env::var("HOST_ID").unwrap_or_else(|_| "unknown".to_string());
+
+    if let Some(tracker) = state.agent_tracker {
+        let id = agent_id.clone();
+        match tokio::task::spawn_blocking(move || tracker.get_agent(&id)).await {
+            Ok(Ok(Some(agent))) => {
+                let response = AgentDetailResponse {
+                    status: "ok".to_string(),
+                    host_id,
+                    agent: Some(agent),
+                    error: None,
+                };
+                (StatusCode::OK, Json(response))
+            }
+            Ok(Ok(None)) => {
+                let response = AgentDetailResponse {
+                    status: "not found".to_string(),
+                    host_id,
+                    agent: None,
+                    error: Some(format!("agent '{}' not found or TTL expired", agent_id)),
+                };
+                (StatusCode::NOT_FOUND, Json(response))
+            }
+            Ok(Err(e)) => {
+                tracing::error!("Failed to get agent {}: {}", agent_id, e);
+                let response = AgentDetailResponse {
+                    status: "error".to_string(),
+                    host_id,
+                    agent: None,
+                    error: Some(e.to_string()),
+                };
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
+            }
+            Err(e) => {
+                tracing::error!("Agent get task panicked: {}", e);
+                let response = AgentDetailResponse {
+                    status: "error".to_string(),
+                    host_id,
+                    agent: None,
+                    error: Some(e.to_string()),
+                };
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
+            }
+        }
+    } else {
+        let response = AgentDetailResponse {
+            status: "error".to_string(),
+            host_id,
+            agent: None,
+            error: Some("Agent tracking not available".to_string()),
+        };
+        (StatusCode::SERVICE_UNAVAILABLE, Json(response))
     }
 }

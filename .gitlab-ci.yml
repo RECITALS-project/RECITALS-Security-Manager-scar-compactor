@@ -1,105 +1,17 @@
-# This is a GitLab CI/CD configuration file for the scar compactor
-# (aka Scar) project.
-stages:          
+stages:
   - build
   - test
+  - security
   - deploy
 
 variables:
   REGISTRY_URL: registry.pdmfc.com
   PUB_REGISTRY_URL: dregistry.pdmfc.com
-  QA_REGISTRY_URL: registry.qa.pdmfc.com
   BASE_IMAGE: $REGISTRY_URL/pdm/compactor:base
   IMAGE_NAME: $REGISTRY_URL/pdm/compactor:$CI_COMMIT_BRANCH
 
-build:
-  stage: build
-  image: docker:29-cli
-  services:
-    - name: docker:29-dind
-      alias: docker
-      command: ["--tls=false"]
-  before_script:
-    - echo "$CI_JOB_TOKEN" | docker login $CI_REGISTRY -u gitlab-ci-token --password-stdin
-  script:
-    - set -e  # Stop on error
-    - VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-    - echo "Checking if base image $BASE_IMAGE exists..."
-    - docker pull "$BASE_IMAGE" || true
-    - | 
-      if ! docker manifest inspect "$BASE_IMAGE" > /dev/null 2>&1; then
-        echo "❌ Image not found, building..."
-        docker build -t "$BASE_IMAGE" -f $CI_PROJECT_DIR/Dockerfile.base $CI_PROJECT_DIR
-        docker push "$BASE_IMAGE"
-      fi
-    # Build the main image which uses pdm_scar:base as its FROM image
-    - docker build -t "$IMAGE_NAME" -f $CI_PROJECT_DIR/Dockerfile $CI_PROJECT_DIR
-    - docker push "$IMAGE_NAME"
-  tags:
-    - itrust6g-docker
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "master"'
-
-test:
-  stage: test
-  needs:
-    - build
-  image: dregistry.pdmfc.com/rust:1.91
-  script:
-    - |
-      set -e
-      cd $CI_PROJECT_DIR
-      cargo test --all
-  tags:
-    - itrust6g-docker 
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "dev" || $CI_COMMIT_BRANCH == "master"'
-
-# Template for Kubernetes deployments with annotation tracking
-.deploy_template: &deploy_template
-  stage: deploy
-  needs:
-    - test
-    - build
-  image: $PUB_REGISTRY_URL/pdm/kubectl-with-bash:1.33.1
-  before_script:
-    - mkdir -p /tmp
-    - echo "$KUBECONFIG_DATA" | base64 -d > /tmp/kubeconfig
-    - chmod 600 /tmp/kubeconfig
-    - export KUBECONFIG=/tmp/kubeconfig
-  script:
-    - |
-      set -e
-      echo "Deploying to Kubernetes"
-      VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-      echo "Using version: $VERSION"
-      TIMESTAMP=$(date +%s)
-      CHANGE_CAUSE="version:${VERSION}; branch:${CI_COMMIT_REF_NAME}; user:${GITLAB_USER_LOGIN:-unknown}; commit:${CI_COMMIT_SHORT_SHA}; timestamp:${TIMESTAMP}"
-      HASH=$(echo $RANDOM | md5sum | cut -c1-8)
-      echo "Change cause: $CHANGE_CAUSE; Hash: $HASH"
-      echo "Applying Kubernetes manifests..."
-      kubectl apply -f ${MANIFEST_FILE}
-      # Annotate the deployment metadata - this is what rollout history reads
-      echo "Patching PodTemplate annotations: change-cause: $CHANGE_CAUSE, timestamp: $TIMESTAMP, hash: $HASH"
-      DEPLOYMENT_JSON='[{"op":"add","path":"/spec/template/metadata/annotations","value":{"ci-change-cause":"'${CHANGE_CAUSE}'","ci-timestamp":"'${TIMESTAMP}'","ci-hash":"'${HASH}'"}}]'
-      kubectl patch daemonset ${DAEMONSET_NAME} -n it6g --type=json -p="$DEPLOYMENT_JSON"
-      kubectl rollout status daemonset/${DAEMONSET_NAME} -n it6g --timeout=300s
-      echo "✅ Done"
-  tags:
-    - k8s-it6g-gitlab-runner
-
-deploy_dev:
-  <<: *deploy_template
-  variables:
-    MANIFEST_FILE: "k8s/scar-compactor-dev.yaml"
-    DAEMONSET_NAME: "scar-compactor-dev"
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "dev"'
-
-deploy_master:
-  <<: *deploy_template
-  variables:
-    MANIFEST_FILE: "k8s/scar-compactor.yaml"
-    DAEMONSET_NAME: "scar-compactor"
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "master"'
+include:
+  - local: .gitlab/ci/test.yml
+  - local: .gitlab/ci/security.yml
+  - local: .gitlab/ci/build.yml
+  - local: .gitlab/ci/deploy.yml
