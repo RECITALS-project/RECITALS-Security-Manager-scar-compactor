@@ -76,6 +76,7 @@ spec:
           image: busybox:latest
           securityContext:
             runAsUser: 0  # root - needed to chown the hostPath directory
+            readOnlyRootFilesystem: true
           command: ['sh', '-c', 'chown 10001:10001 /mnt/data']
           volumeMounts:
             - name: data-volume
