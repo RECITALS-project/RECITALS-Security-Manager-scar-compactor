@@ -195,7 +195,10 @@ async fn main() -> Result<()> {
     // If the ENV variable `REDIS_HOST` is set, use it as the Redis URL
     if let Ok(redis_host) = std::env::var("REDIS_HOST") {
         let redis_port = std::env::var("REDIS_PORT").unwrap_or_else(|_| "6379".to_string());
-        config.redis_url = Some(format!("redis://{redis_host}:{redis_port}"));
+        config.redis_url = Some(match std::env::var("REDIS_PASS").ok() {
+            Some(pass) => format!("redis://:{pass}@{redis_host}:{redis_port}"),
+            None => format!("redis://{redis_host}:{redis_port}"),
+        });
     }
 
     if let Some(redis_url) = matches.get_one::<String>("redis-url") {

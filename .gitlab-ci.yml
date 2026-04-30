@@ -3,6 +3,7 @@ stages:
   - test
   - security
   - deploy
+  - nextonic
 
 variables:
   REGISTRY_URL: registry.pdmfc.com

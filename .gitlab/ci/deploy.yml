@@ -46,3 +46,25 @@ deploy_master:
     DAEMONSET_NAME: "scar-compactor"
   rules:
     - if: '$CI_COMMIT_BRANCH == "master"'
+
+nextonic_deploy_master:
+  stage: nextonic
+  needs:
+    - build
+    - test
+  image: curlimages/curl:8.18.0
+  script:
+    - |
+      set -e
+      echo "Deploying to Nextonic (namespace: it6g)"
+      VERSION=$(grep '^version' $CI_PROJECT_DIR/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+      echo "Using version: $VERSION"
+      curl --fail-with-body -sS -X POST "https://ip.sns-itrust6g.com/api/kubernetes/it6g/apply" \
+        -H "Authorization: Bearer $NEXTONIC_API_KEY" \
+        -H "Content-Type: application/yaml" \
+        --data-binary "@./k8s/scar-compactor-nextonic.yaml"
+      echo "✅ Done"
+  tags:
+    - itrust6g-docker
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master"'
