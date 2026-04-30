@@ -1,0 +1,145 @@
+# Nextonic deployment for SCAR Compactor
+# Differences from scar-compactor.yaml:
+#   - hostPath /data → /opt/scar-data (initContainer ensures 10001:10001 ownership)
+#   - Pod-level runAsUser/runAsGroup moved to container level to allow root initContainer
+#   - Redis is provided by the collector's Nextonic deployment (scar-redis-service)
+#
+# Prerequisites (one-time setup in Nextonic namespace it6g):
+#   1. Registry pull secret: Namespace Dashboard → New Registry Credentials
+#        Secret name : scar-compactor-registry-auth
+#        Registry    : registry.pdmfc.com
+#        Credentials : GitLab deploy token with read_registry scope
+#   2. Deploy the collector Nextonic manifest first (it deploys Redis)
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: it6g
+  name: scar-compactor-service
+spec:
+  selector:
+    app: scar-compactor
+  ports:
+    - protocol: TCP
+      port: 8080
+      targetPort: 8080
+  type: LoadBalancer
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  namespace: it6g
+  name: scar-compactor.k8s.itrust6g.pdmfc.com
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+spec:
+  rules:
+    - host: compactor.k8s.itrust6g.pdmfc.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: scar-compactor-service
+                port:
+                  number: 8080
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  namespace: it6g
+  name: scar-compactor
+  labels:
+    app: scar-compactor
+spec:
+  selector:
+    matchLabels:
+      app: scar-compactor
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: scar-compactor
+    spec:
+      securityContext:
+        # runAsUser/Group set per-container so the initContainer can run as root
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: init-data-dir
+          image: busybox:latest
+          securityContext:
+            runAsUser: 0  # root - needed to chown the hostPath directory
+          command: ['sh', '-c', 'chown 10001:10001 /mnt/data']
+          volumeMounts:
+            - name: data-volume
+              mountPath: /mnt/data
+      containers:
+        - name: scar-compactor
+          image: registry.pdmfc.com/pdm/compactor:master
+          imagePullPolicy: Always
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              memory: "8Gi"
+            requests:
+              memory: "2Gi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          env:
+            - name: HOST_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: REDIS_HOST
+              value: "scar-redis-service"  # Provided by the collector's Nextonic deployment
+            - name: REDIS_PORT
+              value: "6379"
+            - name: REDIS_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: scar-collector-secrets
+                  key: SCAR_REDIS_PASSWORD
+                  optional: true
+          volumeMounts:
+            - name: data-volume
+              mountPath: /app/data
+      imagePullSecrets:
+        - name: scar-compactor-registry-auth
+      volumes:
+        - name: data-volume
+          hostPath:
+            path: /opt/scar-data
+            type: DirectoryOrCreate

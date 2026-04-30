@@ -107,6 +107,12 @@ spec:
               value: "scar-redis-service-dev"
             - name: REDIS_PORT
               value: "6379"
+            - name: REDIS_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: scar-collector-dev-secrets
+                  key: REDIS_PASS
+                  optional: true
       imagePullSecrets:
         - name: scar-compactor-registry-auth
       volumes:
