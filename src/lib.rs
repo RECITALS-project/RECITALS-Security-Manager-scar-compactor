@@ -1,5 +1,7 @@
 pub mod agent_tracker;
+pub mod auth;
 pub mod compactor;
+pub mod db;
 pub mod config;
 pub mod http_handlers;
 pub mod memory_monitor;

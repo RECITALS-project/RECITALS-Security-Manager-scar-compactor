@@ -36,6 +36,21 @@ pub struct CompactorConfig {
     /// this period. Defaults to 3600 (1 hour).
     pub agent_ttl: u64,
 
+    // Auth configuration for /index
+    /// When true, POST /index requires a valid Authorization: Bearer header (JWT or API key).
+    /// Disabled by default to preserve backwards compatibility. Enable via config.toml or
+    /// the INDEX_AUTH_ENABLED environment variable.
+    pub index_auth_enabled: bool,
+    /// Shared HS256/HS384/HS512 secret — must match the collector's JWT_SECRET_KEY.
+    /// Also configurable via the JWT_SECRET_KEY environment variable.
+    pub jwt_secret_key: String,
+    /// JWT algorithm, must match the collector's JWT_ALGORITHM. Defaults to HS256.
+    /// Also configurable via the JWT_ALGORITHM environment variable.
+    pub jwt_algorithm: String,
+
+    // PostgreSQL connection URL for the collector's database (used for auth validation)
+    pub pg_url: Option<String>,
+
     // New compactor section - these fields are for future use and configuration file compatibility
     #[allow(dead_code)]
     pub sync_on_startup: bool,
@@ -68,6 +83,10 @@ impl Default for CompactorConfig {
             bucket_schema_cache_ttl: 3600, // 1 hour
             http_port: 8080,               // Default HTTP server port
             agent_ttl: 3600,               // 1 hour
+            index_auth_enabled: false,
+            jwt_secret_key: String::new(),
+            jwt_algorithm: "HS256".to_string(),
+            pg_url: None,
         }
     }
 }
@@ -205,6 +224,18 @@ pub fn load_config(config_path: Option<&str>) -> anyhow::Result<CompactorConfig>
                 }
                 "agent_ttl" => {
                     config.agent_ttl = value.parse::<u64>()?;
+                }
+                "index_auth_enabled" => {
+                    config.index_auth_enabled = value.parse::<bool>()?;
+                }
+                "jwt_secret_key" => {
+                    config.jwt_secret_key = value.to_string();
+                }
+                "jwt_algorithm" => {
+                    config.jwt_algorithm = value.to_string();
+                }
+                "pg_url" => {
+                    config.pg_url = Some(value.to_string());
                 }
                 // Note: data_directory is deprecated, use bucket_store instead
                 _ => {
