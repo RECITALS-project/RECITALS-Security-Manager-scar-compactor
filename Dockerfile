@@ -11,6 +11,12 @@ RUN cargo build --release --features jemalloc
 # Runtime stage
 FROM debian:bookworm-slim
 
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libssl3 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # Create app directory
 RUN mkdir -p /app
 
