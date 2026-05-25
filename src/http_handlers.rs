@@ -125,6 +125,8 @@ pub struct CompactResponse {
     pub memory_info: Option<std::collections::HashMap<String, String>>,
 }
 
+const REDIS_CHANNEL: &str = "input";
+
 /// TTL for write-permission cache entries (5 minutes, same as the collector).
 const WRITE_PERM_TTL_SECS: usize = 300;
 
@@ -399,7 +401,7 @@ async fn index_core(
     };
 
     match state.redis_ops.lock() {
-        Ok(mut redis_ops) => match redis_ops.lpush("input", &encoded) {
+        Ok(mut redis_ops) => match redis_ops.lpush(REDIS_CHANNEL, &encoded) {
             Ok(_) => {}
             Err(e) => {
                 tracing::error!("Failed to publish data to Redis: {}", e);
@@ -501,7 +503,7 @@ pub async fn index_handler(
 // HTTP endpoint handler for /index (backward compatibility for Chimera agent)
 //
 // Resolves the target index from the `metago-index` request header, falling
-// back to "main" when the header is absent.
+// back to "unknown" when the header is absent.
 #[utoipa::path(
     post,
     path = "/index",
@@ -520,7 +522,7 @@ pub async fn index_legacy_handler(
     let index_name = headers
         .get("metago-index")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("main")
+        .unwrap_or("unknown")
         .to_string();
     index_core(state, headers, body, &index_name).await
 }
