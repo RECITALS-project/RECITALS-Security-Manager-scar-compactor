@@ -128,11 +128,43 @@ spec:
               value: "scar-redis-service"  # Provided by the collector's Nextonic deployment
             - name: REDIS_PORT
               value: "6379"
+            - name: POSTGRES_HOST
+              value: "scar-postgres-service"  # Provided by the collector's Nextonic deployment
+            - name: POSTGRES_DB
+              value: "collector"
+            - name: POSTGRES_USER
+              value: "collector"
+            - name: POSTGRES_SSLMODE
+              value: "require"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: scar-collector-secrets
+                  key: SCAR_POSTGRES_PASSWORD
+                  optional: true
             - name: REDIS_PASS
               valueFrom:
                 secretKeyRef:
                   name: scar-collector-secrets
                   key: SCAR_REDIS_PASSWORD
+                  optional: true
+            - name: INDEX_AUTH_ENABLED
+              valueFrom:
+                secretKeyRef:
+                  name: scar-collector-secrets
+                  key: SCAR_INDEX_AUTH_ENABLED
+                  optional: true
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: scar-collector-secrets
+                  key: SCAR_JWT_SECRET_KEY
+                  optional: true
+            - name: JWT_ALGORITHM
+              valueFrom:
+                secretKeyRef:
+                  name: scar-collector-secrets
+                  key: SCAR_JWT_ALGORITHM
                   optional: true
           volumeMounts:
             - name: data-volume
