@@ -107,43 +107,11 @@ spec:
               value: "scar-redis-service"
             - name: REDIS_PORT
               value: "6379"
-            - name: POSTGRES_HOST
-              value: "postgres-common-service"
-            - name: POSTGRES_DB
-              value: "collector"
-            - name: POSTGRES_USER
-              value: "collector"
-            - name: POSTGRES_SSLMODE
-              value: "require"
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: scar-collector-secrets
-                  key: POSTGRES_PASSWORD
-                  optional: true
             - name: REDIS_PASS
               valueFrom:
                 secretKeyRef:
                   name: scar-collector-secrets
                   key: REDIS_PASS
-                  optional: true
-            - name: INDEX_AUTH_ENABLED
-              valueFrom:
-                secretKeyRef:
-                  name: scar-collector-secrets
-                  key: INDEX_AUTH_ENABLED
-                  optional: true
-            - name: JWT_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: scar-collector-secrets
-                  key: JWT_SECRET_KEY
-                  optional: true
-            - name: JWT_ALGORITHM
-              valueFrom:
-                secretKeyRef:
-                  name: scar-collector-secrets
-                  key: JWT_ALGORITHM
                   optional: true
       imagePullSecrets:
         - name: scar-compactor-registry-auth

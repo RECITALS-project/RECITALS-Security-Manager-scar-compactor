@@ -4,10 +4,6 @@
   needs:
     - test
     - build
-    - sql-injection-scan
-    - semgrep-sast-scan
-    - cargo-dependency-vulnerability-scan
-    - trivy-dependency-vulnerability-scan
   image: $PUB_REGISTRY_URL/pdm/kubectl-with-bash:1.33.1
   before_script:
     - mkdir -p /tmp
@@ -56,10 +52,6 @@ nextonic_deploy_master:
   needs:
     - build
     - test
-    - sql-injection-scan
-    - semgrep-sast-scan
-    - cargo-dependency-vulnerability-scan
-    - trivy-dependency-vulnerability-scan
   image: curlimages/curl:8.18.0
   script:
     - |
