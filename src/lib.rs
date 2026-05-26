@@ -15,8 +15,7 @@ pub mod utils;
 pub use compactor::FileCompactor;
 pub use config::{load_config, CompactorConfig};
 pub use http_handlers::{
-    compact_handler, health_handler, index_handler, index_legacy_handler, memory_handler,
-    ready_handler, AppState,
+    compact_handler, health_handler, index_handler, memory_handler, ready_handler, AppState,
 };
 pub use parquet_utils::{
     get_parquet_file_info, get_parquet_file_size, merge_parquet_files, move_to_broken,

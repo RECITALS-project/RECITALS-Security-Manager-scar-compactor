@@ -5,8 +5,7 @@ use axum::{
 };
 use axum_test::TestServer;
 use compactor::{
-    compact_handler, health_handler, index_handler, index_legacy_handler, memory_handler,
-    ready_handler, AppState,
+    compact_handler, health_handler, index_handler, memory_handler, ready_handler, AppState,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -119,20 +118,23 @@ async fn test_index_endpoint_success() {
     mock_redis.expect_lpush().returning(|_, _| Ok(1));
 
     let app = Router::new()
-        .route("/index/{index_name}", post(index_handler))
+        .route("/index", post(index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
+    // Test data to send
     let test_data = b"Hello, World!";
 
+    // Test the index endpoint
     let response = server
-        .post("/index/test-index")
+        .post("/index")
         .bytes(axum::body::Bytes::from(test_data.to_vec()))
         .add_header("x-real-ip", "192.168.1.100")
         .add_header("x-request-id", "test-request-123")
         .await;
 
+    // Should return 200 OK when Redis is available
     assert_eq!(response.status_code(), StatusCode::OK);
 
     let response_text = response.text();
@@ -146,15 +148,17 @@ async fn test_index_endpoint_with_headers() {
     mock_redis.expect_lpush().returning(|_, _| Ok(1));
 
     let app = Router::new()
-        .route("/index/{index_name}", post(index_handler))
+        .route("/index", post(index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
+    // Test data to send
     let test_data = b"test data for indexing";
 
+    // Test with various headers
     let response = server
-        .post("/index/test-index")
+        .post("/index")
         .bytes(axum::body::Bytes::from(test_data.to_vec()))
         .add_header("x-real-ip", "10.0.0.1")
         .add_header("x-forwarded-for", "192.168.1.1")
@@ -163,9 +167,11 @@ async fn test_index_endpoint_with_headers() {
         .add_header("host", "localhost:8080")
         .await;
 
+    // Should return 200 OK when Redis is available
     assert_eq!(response.status_code(), StatusCode::OK);
 
     let response_text = response.text();
+    println!("Response: {}", response_text);
     assert!(response_text.contains("Indexed"));
     assert!(response_text.contains("bytes from 10.0.0.1"));
     assert!(response_text.contains("host: localhost:8080"));
@@ -177,16 +183,18 @@ async fn test_index_endpoint_empty_body() {
     mock_redis.expect_lpush().returning(|_, _| Ok(1));
 
     let app = Router::new()
-        .route("/index/{index_name}", post(index_handler))
+        .route("/index", post(index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
+    // Test with empty body
     let response = server
-        .post("/index/test-index")
+        .post("/index")
         .bytes(axum::body::Bytes::from(vec![]))
         .await;
 
+    // Should return 200 OK when Redis is available (empty data is still valid)
     assert_eq!(response.status_code(), StatusCode::OK);
 
     let response_text = response.text();
@@ -197,61 +205,22 @@ async fn test_index_endpoint_empty_body() {
 async fn test_endpoints_not_found() {
     let mock_redis = MockRedisOpsImpl::new();
 
+    // Create a test server with only the defined routes
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
-        .route("/index/{index_name}", post(index_handler))
-        .route("/index", post(index_legacy_handler))
+        .route("/index", post(index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
+    // Test non-existent endpoint
     let response = server.get("/nonexistent").await;
     assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
 
+    // Test wrong method
     let response = server.post("/health").await;
     assert_eq!(response.status_code(), StatusCode::METHOD_NOT_ALLOWED);
-}
-
-#[tokio::test]
-async fn test_index_endpoint_invalid_name() {
-    let mock_redis = MockRedisOpsImpl::new();
-
-    let app = Router::new()
-        .route("/index/{index_name}", post(index_handler))
-        .with_state(make_state(mock_redis));
-
-    let server = TestServer::new(app);
-
-    // Names with special characters are rejected
-    let response = server
-        .post("/index/bad%20name")
-        .bytes(axum::body::Bytes::from(b"data".to_vec()))
-        .await;
-    assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
-    assert!(response.text().contains("Invalid index name"));
-}
-
-#[tokio::test]
-async fn test_index_legacy_endpoint() {
-    let mut mock_redis = MockRedisOpsImpl::new();
-    mock_redis.expect_lpush().returning(|_, _| Ok(1));
-
-    let app = Router::new()
-        .route("/index", post(index_legacy_handler))
-        .with_state(make_state(mock_redis));
-
-    let server = TestServer::new(app);
-
-    let response = server
-        .post("/index")
-        .bytes(axum::body::Bytes::from(b"chimera data".to_vec()))
-        .add_header("metago-index", "chimera-index")
-        .add_header("x-real-ip", "10.0.0.2")
-        .await;
-
-    assert_eq!(response.status_code(), StatusCode::OK);
-    assert!(response.text().contains("Indexed"));
 }
 
 #[tokio::test]
@@ -285,7 +254,7 @@ async fn test_index_auth_disabled_passes_without_header() {
     mock_redis.expect_lpush().returning(|_, _| Ok(1));
 
     let app = Router::new()
-        .route("/index", post(index_legacy_handler))
+        .route("/index", post(index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
@@ -304,7 +273,7 @@ async fn test_index_auth_enabled_no_db_pool_returns_401() {
     let mock_redis = MockRedisOpsImpl::new();
 
     let app = Router::new()
-        .route("/index", post(index_legacy_handler))
+        .route("/index", post(index_handler))
         .with_state(make_state_auth_no_db(mock_redis, "secret"));
 
     let server = TestServer::new(app);
@@ -323,7 +292,7 @@ async fn test_index_auth_enabled_missing_header_returns_401() {
     let mock_redis = MockRedisOpsImpl::new();
 
     let app = Router::new()
-        .route("/index", post(index_legacy_handler))
+        .route("/index", post(index_handler))
         .with_state(make_state_auth_no_db(mock_redis, "secret"));
 
     let server = TestServer::new(app);
@@ -341,7 +310,7 @@ async fn test_index_auth_enabled_non_bearer_header_returns_401() {
     let mock_redis = MockRedisOpsImpl::new();
 
     let app = Router::new()
-        .route("/index", post(index_legacy_handler))
+        .route("/index", post(index_handler))
         .with_state(make_state_auth_no_db(mock_redis, "secret"));
 
     let server = TestServer::new(app);
