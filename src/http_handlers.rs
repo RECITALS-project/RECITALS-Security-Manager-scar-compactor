@@ -12,8 +12,6 @@ use tracing::debug;
 use utoipa::ToSchema;
 
 use crate::agent_tracker::{AgentInfo, AgentTracker};
-use crate::auth::{extract_bearer_token, is_api_key, validate_jwt};
-use crate::db::DbPool;
 
 fn or_header<'a>(h: &'a HeaderMap, pref: &str, fb: &str) -> Option<&'a str> {
     h.get(fb).or_else(|| h.get(pref)).and_then(|v| v.to_str().ok())
@@ -27,8 +25,6 @@ fn or_header_def(h: &HeaderMap, pref: &str, fb: &str, def: &str) -> String {
 pub trait RedisOps: Send + Sync {
     fn lpush(&mut self, channel: &str, data: &[u8]) -> Result<i32, redis::RedisError>;
     fn ping(&mut self) -> Result<String, redis::RedisError>;
-    fn cache_get(&mut self, key: &str) -> Result<Option<String>, redis::RedisError>;
-    fn cache_set(&mut self, key: &str, ttl_secs: usize, value: &str) -> Result<(), redis::RedisError>;
 }
 
 #[derive(Clone)]
@@ -36,10 +32,6 @@ pub struct AppState {
     pub redis_ops: Arc<Mutex<dyn RedisOps>>,
     pub compactor: Option<Arc<crate::compactor::FileCompactor>>,
     pub agent_tracker: Option<Arc<AgentTracker>>,
-    pub index_auth_enabled: bool,
-    pub jwt_secret_key: String,
-    pub jwt_algorithm: String,
-    pub db_pool: Option<DbPool>,
 }
 
 pub struct RealRedisOps {
@@ -55,16 +47,6 @@ impl RedisOps for RealRedisOps {
     fn ping(&mut self) -> Result<String, redis::RedisError> {
         let mut conn = self.client.get_connection()?;
         redis::cmd("PING").query(&mut conn)
-    }
-
-    fn cache_get(&mut self, key: &str) -> Result<Option<String>, redis::RedisError> {
-        let mut conn = self.client.get_connection()?;
-        redis::cmd("GET").arg(key).query(&mut conn)
-    }
-
-    fn cache_set(&mut self, key: &str, ttl_secs: usize, value: &str) -> Result<(), redis::RedisError> {
-        let mut conn = self.client.get_connection()?;
-        redis::cmd("SETEX").arg(key).arg(ttl_secs).arg(value).query(&mut conn)
     }
 }
 
@@ -125,193 +107,32 @@ pub struct CompactResponse {
     pub memory_info: Option<std::collections::HashMap<String, String>>,
 }
 
-const REDIS_CHANNEL: &str = "input";
-
-/// TTL for write-permission cache entries (5 minutes, same as the collector).
-const WRITE_PERM_TTL_SECS: usize = 300;
-
-/// Read a cached permission result from Redis.  Returns `Some(true/false)` on a cache hit,
-/// `None` on a miss or any Redis error (errors are silently ignored so auth degrades to DB).
-fn redis_perm_get(redis_ops: &Arc<Mutex<dyn RedisOps>>, key: &str) -> Option<bool> {
-    match redis_ops.lock() {
-        Ok(mut ops) => match ops.cache_get(key) {
-            Ok(Some(v)) => match v.as_str() {
-                "1" => Some(true),
-                "0" => Some(false),
-                _ => None,
-            },
-            _ => None,
-        },
-        Err(_) => None,
-    }
-}
-
-/// Write a permission result to Redis with a fixed TTL.  Errors are silently ignored.
-fn redis_perm_set(redis_ops: &Arc<Mutex<dyn RedisOps>>, key: &str, allowed: bool) {
-    if let Ok(mut ops) = redis_ops.lock() {
-        let _ = ops.cache_set(key, WRITE_PERM_TTL_SECS, if allowed { "1" } else { "0" });
-    }
-}
-
-/// Validate the Authorization header for POST /index.
-/// Returns true if the credential is valid and the user has write access to `index_name`.
-///
-/// - JWT warm path: JWT signature validated locally (CPU only) → Redis cache lookup; no DB.
-/// - JWT cold path: as above → DB user-active check + write-access check → cached in Redis.
-/// - API key warm path: Redis cache lookup on SHA-256 prefix; no DB.
-/// - API key cold path: DB lookup → cached in Redis.
-///
-/// Cache key: `scar:write_perm:{user_id}:{index}` (JWT)
-///            `scar:write_perm:ak:{hash16}:{index}` (API key)
-///
-/// Fails closed: if the DB pool is not configured or any query fails, the request is rejected.
-async fn check_index_auth(headers: &HeaderMap, state: &AppState, index_name: &str) -> bool {
-    let pool = match &state.db_pool {
-        Some(p) => p,
-        None => {
-            tracing::error!("/index auth: no database pool configured; rejecting request");
-            return false;
-        }
-    };
-
-    let auth_header = match headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(h) => h,
-        None => {
-            tracing::warn!("/index request rejected: missing Authorization header");
-            return false;
-        }
-    };
-
-    let token = match extract_bearer_token(auth_header) {
-        Some(t) => t,
-        None => {
-            tracing::warn!("/index request rejected: Authorization header is not Bearer");
-            return false;
-        }
-    };
-
-    if is_api_key(token) {
-        // API key path: use SHA-256 prefix as cache key so we never hit the DB on a warm request.
-        use sha2::{Digest, Sha256};
-        let hash = Sha256::digest(token.as_bytes());
-        let hex: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
-        let cache_key = format!("scar:write_perm:ak:{}:{}", &hex[..16], index_name);
-
-        // Warm path — cache hit.
-        if let Some(cached) = redis_perm_get(&state.redis_ops, &cache_key) {
-            if !cached {
-                tracing::warn!("/index request rejected (cached): API key lacks write access to '{}'", index_name);
-            }
-            return cached;
-        }
-
-        // Cold path — DB lookup.
-        let user_id = match crate::db::validate_api_key(pool, &hex).await {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                tracing::warn!("/index request rejected: API key not found or inactive");
-                return false;
-            }
-            Err(e) => {
-                tracing::error!("/index auth: DB error validating API key: {}", e);
-                return false;
-            }
-        };
-        let allowed = match crate::db::user_has_index_write_access(pool, user_id, index_name).await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::error!("/index auth: DB error checking index write access: {}", e);
-                return false;
-            }
-        };
-        redis_perm_set(&state.redis_ops, &cache_key, allowed);
-        if !allowed {
-            tracing::warn!("/index request rejected: user {} lacks write access to index '{}'", user_id, index_name);
-        }
-        allowed
-    } else {
-        // JWT path: extract user_id from claims without any DB query (local validation only).
-        let claims = match validate_jwt(token, &state.jwt_secret_key, &state.jwt_algorithm) {
-            Some(c) => c,
-            None => {
-                tracing::warn!("/index request rejected: invalid or expired JWT");
-                return false;
-            }
-        };
-        let user_id: i32 = match claims.sub.parse() {
-            Ok(n) => n,
-            Err(_) => {
-                tracing::warn!("/index request rejected: JWT sub claim is not a valid user ID");
-                return false;
-            }
-        };
-        let cache_key = format!("scar:write_perm:{}:{}", user_id, index_name);
-
-        // Warm path — cache hit.
-        if let Some(cached) = redis_perm_get(&state.redis_ops, &cache_key) {
-            if !cached {
-                tracing::warn!("/index request rejected (cached): user {} lacks write access to '{}'", user_id, index_name);
-            }
-            return cached;
-        }
-
-        // Cold path — confirm user is still active, then check write permission.
-        match crate::db::validate_user_active(pool, user_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::warn!("/index request rejected: user {} is inactive", user_id);
-                return false;
-            }
-            Err(e) => {
-                tracing::error!("/index auth: DB error checking user liveness: {}", e);
-                return false;
-            }
-        }
-        let allowed = match crate::db::user_has_index_write_access(pool, user_id, index_name).await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::error!("/index auth: DB error checking index write access: {}", e);
-                return false;
-            }
-        };
-        redis_perm_set(&state.redis_ops, &cache_key, allowed);
-        if !allowed {
-            tracing::warn!("/index request rejected: user {} lacks write access to index '{}'", user_id, index_name);
-        }
-        allowed
-    }
-}
-
-fn is_valid_index_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-}
-
-async fn index_core(
-    state: AppState,
+// HTTP endpoint handler for /index
+#[utoipa::path(
+    post,
+    path = "/index",
+    request_body(content = Vec<u8>, description = "Data to index", content_type = "application/octet-stream"),
+    responses(
+        (status = 200, description = "Data indexed successfully", body = String),
+        (status = 500, description = "Internal server error", body = String)
+    ),
+    tag = "data"
+)]
+pub async fn index_handler(
+    State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-    index_name: &str,
-) -> (StatusCode, String) {
+) -> impl IntoResponse {
     let start_time = chrono::Utc::now();
 
-    if state.index_auth_enabled {
-        let authorized = check_index_auth(&headers, &state, index_name).await;
-        if !authorized {
-            return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
-        }
-    }
-
+    // Extract source IP from headers
     let source = headers
         .get("x-real-ip")
         .or_else(|| headers.get("x-forwarded-for"))
         .and_then(|v| v.to_str().ok())
         .unwrap_or("unknown");
 
+    // Extract specific headers for logging
     let header_names = [
         ("host", "host"),
         ("x-real-ip", "ip"),
@@ -334,8 +155,10 @@ async fn index_core(
         })
         .collect();
 
+    let redis_channel = "input";
     let data_len = body.len();
 
+    // Extract agent-identification headers for tracking.
     let agent_id = headers
         .get("metago-agentid")
         .and_then(|v| v.to_str().ok())
@@ -361,47 +184,9 @@ async fn index_core(
     let agent_os = or_header_def(&headers, "x-agent-os", "metago-os", "");
     let agent_arch = or_header_def(&headers, "x-agent-arch", "metago-architecture", "");
 
-    // Parse body into a list of events. Accepts a JSON array, a single JSON
-    // object, or falls back to a single {"_raw": "..."} event for plain text.
-    let mut events: Vec<serde_json::Value> = match serde_json::from_slice::<serde_json::Value>(&body) {
-        Ok(serde_json::Value::Array(arr)) => arr,
-        Ok(val) => vec![val],
-        Err(_) => {
-            let raw = std::str::from_utf8(&body).unwrap_or("").trim().to_string();
-            vec![serde_json::json!({"_raw": raw})]
-        }
-    };
-
-    // The collector skips any event missing a "_time" field. Stamp events that
-    // don't already have one with the ingest time in ISO-8601 format.
-    let now = start_time.to_rfc3339();
-    for event in &mut events {
-        if let Some(obj) = event.as_object_mut() {
-            obj.entry("_time").or_insert_with(|| serde_json::Value::String(now.clone()));
-        }
-    }
-
-    // Wrap in the envelope the collector's Redis consumer expects:
-    // {"header": {"index": "<name>"}, "events": [...]}
-    let payload = serde_json::json!({
-        "header": { "index": index_name },
-        "events": events,
-    });
-
-    let encoded = match serde_json::to_vec(&payload) {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::error!("Failed to serialize payload: {}", e);
-            let duration = (chrono::Utc::now() - start_time).num_milliseconds();
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to serialize payload in {} ms. Error: {}", duration, e),
-            );
-        }
-    };
-
+    // Push data to Redis
     match state.redis_ops.lock() {
-        Ok(mut redis_ops) => match redis_ops.lpush(REDIS_CHANNEL, &encoded) {
+        Ok(mut redis_ops) => match redis_ops.lpush(redis_channel, &body) {
             Ok(_) => {}
             Err(e) => {
                 tracing::error!("Failed to publish data to Redis: {}", e);
@@ -465,66 +250,6 @@ async fn index_core(
     debug!("{}", msg);
 
     (StatusCode::OK, msg)
-}
-
-// HTTP endpoint handler for /index/{index_name}
-#[utoipa::path(
-    post,
-    path = "/index/{index_name}",
-    params(
-        ("index_name" = String, Path, description = "Target index name (alphanumeric, hyphens, underscores; max 64 chars)")
-    ),
-    request_body(content = Vec<u8>, description = "Data to index", content_type = "application/octet-stream"),
-    responses(
-        (status = 200, description = "Data indexed successfully", body = String),
-        (status = 400, description = "Invalid index name", body = String),
-        (status = 500, description = "Internal server error", body = String)
-    ),
-    tag = "data"
-)]
-pub async fn index_handler(
-    State(state): State<AppState>,
-    Path(index_name): Path<String>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
-    if !is_valid_index_name(&index_name) {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!(
-                "Invalid index name '{}': must be 1-64 alphanumeric, hyphen, or underscore characters",
-                index_name
-            ),
-        );
-    }
-    index_core(state, headers, body, &index_name).await
-}
-
-// HTTP endpoint handler for /index (backward compatibility for Chimera agent)
-//
-// Resolves the target index from the `metago-index` request header, falling
-// back to "unknown" when the header is absent.
-#[utoipa::path(
-    post,
-    path = "/index",
-    request_body(content = Vec<u8>, description = "Data to index", content_type = "application/octet-stream"),
-    responses(
-        (status = 200, description = "Data indexed successfully", body = String),
-        (status = 500, description = "Internal server error", body = String)
-    ),
-    tag = "data"
-)]
-pub async fn index_legacy_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
-    let index_name = headers
-        .get("metago-index")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-    index_core(state, headers, body, &index_name).await
 }
 
 // HTTP endpoint handler for /health
