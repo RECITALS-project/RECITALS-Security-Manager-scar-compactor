@@ -115,6 +115,10 @@ impl AgentTracker {
         format!("agent_tp:{}:{}", self.host_id, agent_id)
     }
 
+    fn last_seen_key(agent_id: &str) -> String {
+        format!("agent_ls:{agent_id}")
+    }
+
     fn current_minute_bucket() -> u64 {
         chrono::Utc::now().timestamp() as u64 / 60
     }
@@ -174,6 +178,8 @@ impl AgentTracker {
     ) -> Result<(), redis::RedisError> {
         let mut conn = self.client.get_connection()?;
         let now = chrono::Utc::now().to_rfc3339();
+        let now_epoch = chrono::Utc::now().timestamp() as f64;
+        let ls_key = Self::last_seen_key(agent_id);
         let agent_key = self.agent_key(agent_id);
         let registry_key = self.registry_key();
         let tp_key = self.throughput_key(agent_id);
@@ -219,6 +225,10 @@ impl AgentTracker {
             .hincr(&agent_key, "total_packets", 1i64)
             .ignore()
             .expire(&agent_key, ttl)
+            .ignore()
+            .set(&ls_key, now_epoch.to_string())
+            .arg("EX")
+            .arg(ttl)
             .ignore()
             // Per-minute throughput bucket (composite hash, TTL = 32 min).
             .hincr(&tp_key, format!("{now_minute}_bytes"), data_len_i64)
