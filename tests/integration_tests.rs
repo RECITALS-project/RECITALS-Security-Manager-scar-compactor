@@ -35,6 +35,10 @@ async fn test_compactor_integration() {
         sync_on_startup: false,
         background_sync: false,
         agent_ttl: 3600,
+        index_auth_enabled: false,
+        jwt_secret_key: String::new(),
+        jwt_algorithm: "HS256".to_string(),
+        pg_url: None,
     };
 
     let running = Arc::new(AtomicBool::new(true));

@@ -115,6 +115,10 @@ impl AgentTracker {
         format!("agent_tp:{}:{}", self.host_id, agent_id)
     }
 
+    fn last_seen_key(agent_id: &str) -> String {
+        format!("agent_ls:{agent_id}")
+    }
+
     fn current_minute_bucket() -> u64 {
         chrono::Utc::now().timestamp() as u64 / 60
     }
@@ -174,6 +178,8 @@ impl AgentTracker {
     ) -> Result<(), redis::RedisError> {
         let mut conn = self.client.get_connection()?;
         let now = chrono::Utc::now().to_rfc3339();
+        let now_epoch = chrono::Utc::now().timestamp() as f64;
+        let ls_key = Self::last_seen_key(agent_id);
         let agent_key = self.agent_key(agent_id);
         let registry_key = self.registry_key();
         let tp_key = self.throughput_key(agent_id);
@@ -220,12 +226,21 @@ impl AgentTracker {
             .ignore()
             .expire(&agent_key, ttl)
             .ignore()
+            .set(&ls_key, now_epoch.to_string())
+            .arg("EX")
+            .arg(ttl)
+            .ignore()
             // Per-minute throughput bucket (composite hash, TTL = 32 min).
             .hincr(&tp_key, format!("{now_minute}_bytes"), data_len_i64)
             .ignore()
             .hincr(&tp_key, format!("{now_minute}_pkts"), 1i64)
             .ignore()
-            .expire(&tp_key, tp_ttl)
+            // NX: only set TTL on key creation — prevents indefinite accumulation of old
+            // minute buckets caused by the TTL being reset on every write from active agents.
+            .cmd("EXPIRE")
+            .arg(&tp_key)
+            .arg(tp_ttl)
+            .arg("NX")
             .ignore();
 
         let _: Vec<redis::Value> = pipe.query(&mut conn)?;
@@ -310,6 +325,39 @@ impl AgentTracker {
         }
     }
 
+    /// Delete throughput hash fields older than 32 minutes for all known agents.
+    ///
+    /// Companion to the EXPIRE NX fix in upsert_agent: once existing bloated keys cycle out
+    /// (after their current TTL expires), new keys will never accumulate more than ~64 fields.
+    /// This prune accelerates recovery for already-bloated keys.
+    pub fn prune_tp_buckets(&self) -> Result<usize, redis::RedisError> {
+        let mut conn = self.client.get_connection()?;
+        let agent_ids: Vec<String> = conn.smembers(self.registry_key())?;
+        if agent_ids.is_empty() {
+            return Ok(0);
+        }
+        let now_minute = Self::current_minute_bucket();
+        let cutoff = now_minute.saturating_sub(32);
+        let mut total_pruned = 0usize;
+        for agent_id in &agent_ids {
+            let tp_key = self.throughput_key(agent_id);
+            let fields: Vec<String> = conn.hkeys(&tp_key)?;
+            let stale: Vec<String> = fields
+                .into_iter()
+                .filter(|f| {
+                    f.rfind('_')
+                        .and_then(|sep| f[..sep].parse::<u64>().ok())
+                        .map_or(false, |bucket| bucket < cutoff)
+                })
+                .collect();
+            if !stale.is_empty() {
+                total_pruned += stale.len();
+                let _: usize = conn.hdel(&tp_key, stale)?;
+            }
+        }
+        Ok(total_pruned)
+    }
+
     /// Remove registry entries whose backing hash has expired (TTL elapsed).
     ///
     /// Mirrors the pattern used by `node_presence` cleanup. Returns the number of stale entries
@@ -366,11 +414,23 @@ impl AgentTracker {
                 }
                 elapsed = 0;
                 let tracker = Arc::clone(&self);
-                match tokio::task::spawn_blocking(move || tracker.cleanup_stale_agents()).await {
-                    Ok(Ok(n)) if n > 0 => debug!("Agent cleanup: evicted {} stale entries", n),
+                match tokio::task::spawn_blocking(move || {
+                    let evicted = tracker.cleanup_stale_agents()?;
+                    let pruned = tracker.prune_tp_buckets()?;
+                    Ok::<_, redis::RedisError>((evicted, pruned))
+                })
+                .await
+                {
+                    Ok(Ok((evicted, pruned))) => {
+                        if evicted > 0 {
+                            debug!("Agent cleanup: evicted {} stale entries", evicted);
+                        }
+                        if pruned > 0 {
+                            debug!("Agent cleanup: pruned {} stale tp bucket fields", pruned);
+                        }
+                    }
                     Ok(Err(e)) => error!("Agent cleanup Redis error: {}", e),
                     Err(e) => error!("Agent cleanup task panicked: {}", e),
-                    _ => {}
                 }
             }
         })

@@ -1,5 +1,7 @@
 mod agent_tracker;
+mod auth;
 mod bucket_info_store;
+mod db;
 mod compactor;
 mod config;
 mod http_handlers;
@@ -86,6 +88,10 @@ async fn run_http_server(
     compactor: Option<Arc<FileCompactor>>,
     host_id: String,
     agent_ttl: u64,
+    index_auth_enabled: bool,
+    jwt_secret_key: String,
+    jwt_algorithm: String,
+    db_pool: Option<crate::db::DbPool>,
 ) -> Result<()> {
     let client = redis::Client::open(redis_url.as_str())?;
     let redis_ops = Arc::new(Mutex::new(RealRedisOps { client }));
@@ -102,6 +108,10 @@ async fn run_http_server(
         redis_ops,
         compactor: compactor.clone(),
         agent_tracker: Some(agent_tracker),
+        index_auth_enabled,
+        jwt_secret_key,
+        jwt_algorithm,
+        db_pool,
     };
 
     let app = Router::new()
@@ -210,6 +220,37 @@ async fn main() -> Result<()> {
         config.host_id = host_id;
     }
 
+    // Auth env var overrides (take priority over config.toml)
+    if let Ok(v) = std::env::var("INDEX_AUTH_ENABLED") {
+        config.index_auth_enabled = v.parse::<bool>().unwrap_or(false);
+    }
+    if let Ok(v) = std::env::var("JWT_SECRET_KEY") {
+        config.jwt_secret_key = v;
+    }
+    if let Ok(v) = std::env::var("JWT_ALGORITHM") {
+        config.jwt_algorithm = v;
+    }
+
+    // Build PostgreSQL URL from env vars (DB_URL takes precedence, then POSTGRES_* vars)
+    if let Ok(db_url) = std::env::var("DB_URL") {
+        config.pg_url = Some(db_url);
+    } else if let Ok(pg_host) = std::env::var("POSTGRES_HOST") {
+        let pg_port = std::env::var("POSTGRES_PORT").unwrap_or_else(|_| "5432".to_string());
+        let pg_db = std::env::var("POSTGRES_DB").unwrap_or_else(|_| "collector".to_string());
+        let pg_user = std::env::var("POSTGRES_USER").unwrap_or_else(|_| "collector".to_string());
+        let pg_sslmode = std::env::var("POSTGRES_SSLMODE").unwrap_or_else(|_| "prefer".to_string());
+        config.pg_url = Some(match std::env::var("POSTGRES_PASSWORD").ok() {
+            Some(pass) => format!(
+                "postgres://{}:{}@{}:{}/{}?sslmode={}",
+                pg_user, pass, pg_host, pg_port, pg_db, pg_sslmode
+            ),
+            None => format!(
+                "postgres://{}@{}:{}/{}?sslmode={}",
+                pg_user, pg_host, pg_port, pg_db, pg_sslmode
+            ),
+        });
+    }
+
     // Override http_port only if explicitly provided via command line
     if let Some(http_port_str) = matches.get_one::<String>("http-port") {
         if let Ok(port) = http_port_str.parse::<u16>() {
@@ -259,6 +300,34 @@ async fn main() -> Result<()> {
         info!("Received shutdown signal");
         running_clone.store(false, Ordering::Relaxed);
     });
+
+    // Connect to the collector's PostgreSQL database (used for auth validation)
+    let db_pool = if let Some(pg_url) = &config.pg_url {
+        match crate::db::connect(pg_url).await {
+            Ok(pool) => {
+                info!("Connected to PostgreSQL for auth validation");
+                Some(pool)
+            }
+            Err(e) => {
+                if config.index_auth_enabled {
+                    tracing::error!(
+                        "Failed to connect to PostgreSQL (required when index_auth_enabled=true): {}",
+                        e
+                    );
+                } else {
+                    tracing::warn!("Failed to connect to PostgreSQL: {}", e);
+                }
+                None
+            }
+        }
+    } else {
+        if config.index_auth_enabled {
+            tracing::warn!(
+                "index_auth_enabled=true but no PostgreSQL URL configured; all /index requests will be rejected"
+            );
+        }
+        None
+    };
 
     // Create the compactor (no Mutex needed; internal atomic lock coordinates tasks)
     let compactor = Arc::new(FileCompactor::new(config.clone(), running.clone())?);
@@ -330,6 +399,10 @@ async fn main() -> Result<()> {
             let running_clone = running.clone();
             let host_id_clone = config.host_id.clone();
             let agent_ttl = config.agent_ttl;
+            let index_auth_enabled = config.index_auth_enabled;
+            let jwt_secret_key = config.jwt_secret_key.clone();
+            let jwt_algorithm = config.jwt_algorithm.clone();
+            let db_pool_clone = db_pool.clone();
             Some(tokio::spawn(async move {
                 if let Err(e) = run_http_server(
                     redis_url_clone,
@@ -338,6 +411,10 @@ async fn main() -> Result<()> {
                     Some(compactor.clone()),
                     host_id_clone,
                     agent_ttl,
+                    index_auth_enabled,
+                    jwt_secret_key,
+                    jwt_algorithm,
+                    db_pool_clone,
                 )
                 .await
                 {

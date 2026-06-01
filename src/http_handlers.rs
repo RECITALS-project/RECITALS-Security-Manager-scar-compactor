@@ -12,6 +12,8 @@ use tracing::debug;
 use utoipa::ToSchema;
 
 use crate::agent_tracker::{AgentInfo, AgentTracker};
+use crate::auth::{extract_bearer_token, is_api_key, validate_jwt};
+use crate::db::DbPool;
 
 fn or_header<'a>(h: &'a HeaderMap, pref: &str, fb: &str) -> Option<&'a str> {
     h.get(fb).or_else(|| h.get(pref)).and_then(|v| v.to_str().ok())
@@ -25,6 +27,8 @@ fn or_header_def(h: &HeaderMap, pref: &str, fb: &str, def: &str) -> String {
 pub trait RedisOps: Send + Sync {
     fn lpush(&mut self, channel: &str, data: &[u8]) -> Result<i32, redis::RedisError>;
     fn ping(&mut self) -> Result<String, redis::RedisError>;
+    fn cache_get(&mut self, key: &str) -> Result<Option<String>, redis::RedisError>;
+    fn cache_set(&mut self, key: &str, ttl_secs: usize, value: &str) -> Result<(), redis::RedisError>;
 }
 
 #[derive(Clone)]
@@ -32,6 +36,10 @@ pub struct AppState {
     pub redis_ops: Arc<Mutex<dyn RedisOps>>,
     pub compactor: Option<Arc<crate::compactor::FileCompactor>>,
     pub agent_tracker: Option<Arc<AgentTracker>>,
+    pub index_auth_enabled: bool,
+    pub jwt_secret_key: String,
+    pub jwt_algorithm: String,
+    pub db_pool: Option<DbPool>,
 }
 
 pub struct RealRedisOps {
@@ -47,6 +55,16 @@ impl RedisOps for RealRedisOps {
     fn ping(&mut self) -> Result<String, redis::RedisError> {
         let mut conn = self.client.get_connection()?;
         redis::cmd("PING").query(&mut conn)
+    }
+
+    fn cache_get(&mut self, key: &str) -> Result<Option<String>, redis::RedisError> {
+        let mut conn = self.client.get_connection()?;
+        redis::cmd("GET").arg(key).query(&mut conn)
+    }
+
+    fn cache_set(&mut self, key: &str, ttl_secs: usize, value: &str) -> Result<(), redis::RedisError> {
+        let mut conn = self.client.get_connection()?;
+        redis::cmd("SETEX").arg(key).arg(ttl_secs).arg(value).query(&mut conn)
     }
 }
 
@@ -107,6 +125,164 @@ pub struct CompactResponse {
     pub memory_info: Option<std::collections::HashMap<String, String>>,
 }
 
+/// TTL for write-permission cache entries (5 minutes, same as the collector).
+const WRITE_PERM_TTL_SECS: usize = 300;
+
+/// Read a cached permission result from Redis.  Returns `Some(true/false)` on a cache hit,
+/// `None` on a miss or any Redis error (errors are silently ignored so auth degrades to DB).
+fn redis_perm_get(redis_ops: &Arc<Mutex<dyn RedisOps>>, key: &str) -> Option<bool> {
+    match redis_ops.lock() {
+        Ok(mut ops) => match ops.cache_get(key) {
+            Ok(Some(v)) => match v.as_str() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// Write a permission result to Redis with a fixed TTL.  Errors are silently ignored.
+fn redis_perm_set(redis_ops: &Arc<Mutex<dyn RedisOps>>, key: &str, allowed: bool) {
+    if let Ok(mut ops) = redis_ops.lock() {
+        let _ = ops.cache_set(key, WRITE_PERM_TTL_SECS, if allowed { "1" } else { "0" });
+    }
+}
+
+/// Validate the Authorization header for POST /index.
+/// Returns true if the credential is valid and the user has write access to `index_name`.
+///
+/// - JWT warm path: JWT signature validated locally (CPU only) → Redis cache lookup; no DB.
+/// - JWT cold path: as above → DB user-active check + write-access check → cached in Redis.
+/// - API key warm path: Redis cache lookup on SHA-256 prefix; no DB.
+/// - API key cold path: DB lookup → cached in Redis.
+///
+/// Cache key: `scar:write_perm:{user_id}:{index}` (JWT)
+///            `scar:write_perm:ak:{hash16}:{index}` (API key)
+///
+/// Fails closed: if the DB pool is not configured or any query fails, the request is rejected.
+async fn check_index_auth(headers: &HeaderMap, state: &AppState, index_name: &str) -> bool {
+    let pool = match &state.db_pool {
+        Some(p) => p,
+        None => {
+            tracing::error!("/index auth: no database pool configured; rejecting request");
+            return false;
+        }
+    };
+
+    let auth_header = match headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(h) => h,
+        None => {
+            tracing::warn!("/index request rejected: missing Authorization header");
+            return false;
+        }
+    };
+
+    let token = match extract_bearer_token(auth_header) {
+        Some(t) => t,
+        None => {
+            tracing::warn!("/index request rejected: Authorization header is not Bearer");
+            return false;
+        }
+    };
+
+    if is_api_key(token) {
+        // API key path: use SHA-256 prefix as cache key so we never hit the DB on a warm request.
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(token.as_bytes());
+        let hex: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
+        let cache_key = format!("scar:write_perm:ak:{}:{}", &hex[..16], index_name);
+
+        // Warm path — cache hit.
+        if let Some(cached) = redis_perm_get(&state.redis_ops, &cache_key) {
+            if !cached {
+                tracing::warn!("/index request rejected (cached): API key lacks write access to '{}'", index_name);
+            }
+            return cached;
+        }
+
+        // Cold path — DB lookup.
+        let user_id = match crate::db::validate_api_key(pool, &hex).await {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                tracing::warn!("/index request rejected: API key not found or inactive");
+                return false;
+            }
+            Err(e) => {
+                tracing::error!("/index auth: DB error validating API key: {}", e);
+                return false;
+            }
+        };
+        let allowed = match crate::db::user_has_index_write_access(pool, user_id, index_name).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!("/index auth: DB error checking index write access: {}", e);
+                return false;
+            }
+        };
+        redis_perm_set(&state.redis_ops, &cache_key, allowed);
+        if !allowed {
+            tracing::warn!("/index request rejected: user {} lacks write access to index '{}'", user_id, index_name);
+        }
+        allowed
+    } else {
+        // JWT path: extract user_id from claims without any DB query (local validation only).
+        let claims = match validate_jwt(token, &state.jwt_secret_key, &state.jwt_algorithm) {
+            Some(c) => c,
+            None => {
+                tracing::warn!("/index request rejected: invalid or expired JWT");
+                return false;
+            }
+        };
+        let user_id: i32 = match claims.sub.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                tracing::warn!("/index request rejected: JWT sub claim is not a valid user ID");
+                return false;
+            }
+        };
+        let cache_key = format!("scar:write_perm:{}:{}", user_id, index_name);
+
+        // Warm path — cache hit.
+        if let Some(cached) = redis_perm_get(&state.redis_ops, &cache_key) {
+            if !cached {
+                tracing::warn!("/index request rejected (cached): user {} lacks write access to '{}'", user_id, index_name);
+            }
+            return cached;
+        }
+
+        // Cold path — confirm user is still active, then check write permission.
+        match crate::db::validate_user_active(pool, user_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!("/index request rejected: user {} is inactive", user_id);
+                return false;
+            }
+            Err(e) => {
+                tracing::error!("/index auth: DB error checking user liveness: {}", e);
+                return false;
+            }
+        }
+        let allowed = match crate::db::user_has_index_write_access(pool, user_id, index_name).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!("/index auth: DB error checking index write access: {}", e);
+                return false;
+            }
+        };
+        redis_perm_set(&state.redis_ops, &cache_key, allowed);
+        if !allowed {
+            tracing::warn!("/index request rejected: user {} lacks write access to index '{}'", user_id, index_name);
+        }
+        allowed
+    }
+}
+
 // HTTP endpoint handler for /index
 #[utoipa::path(
     post,
@@ -124,6 +300,18 @@ pub async fn index_handler(
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     let start_time = chrono::Utc::now();
+
+    // Auth check — only runs when index_auth_enabled = true
+    if state.index_auth_enabled {
+        let index_name = headers
+            .get("metago-index")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("unknown");
+        let authorized = check_index_auth(&headers, &state, index_name).await;
+        if !authorized {
+            return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
+        }
+    }
 
     // Extract source IP from headers
     let source = headers

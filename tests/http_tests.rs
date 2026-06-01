@@ -17,6 +17,34 @@ mock! {
     impl compactor::http_handlers::RedisOps for RedisOpsImpl {
         fn lpush(&mut self, channel: &str, data: &[u8]) -> Result<i32, redis::RedisError>;
         fn ping(&mut self) -> Result<String, redis::RedisError>;
+        fn cache_get(&mut self, key: &str) -> Result<Option<String>, redis::RedisError>;
+        fn cache_set(&mut self, key: &str, ttl_secs: usize, value: &str) -> Result<(), redis::RedisError>;
+    }
+}
+
+/// Builds an AppState with auth disabled (the default). All existing tests use this.
+fn make_state(redis: MockRedisOpsImpl) -> AppState {
+    AppState {
+        redis_ops: Arc::new(Mutex::new(redis)),
+        compactor: None,
+        agent_tracker: None,
+        index_auth_enabled: false,
+        jwt_secret_key: String::new(),
+        jwt_algorithm: "HS256".to_string(),
+        db_pool: None,
+    }
+}
+
+/// Builds an AppState with auth enabled but no DB pool (fails closed).
+fn make_state_auth_no_db(redis: MockRedisOpsImpl, secret: &str) -> AppState {
+    AppState {
+        redis_ops: Arc::new(Mutex::new(redis)),
+        compactor: None,
+        agent_tracker: None,
+        index_auth_enabled: true,
+        jwt_secret_key: secret.to_string(),
+        jwt_algorithm: "HS256".to_string(),
+        db_pool: None,
     }
 }
 
@@ -69,11 +97,7 @@ async fn test_ready_endpoint_redis_connected() {
 
     let app = Router::new()
         .route("/ready", get(ready_handler))
-        .with_state(AppState {
-            redis_ops: Arc::new(Mutex::new(mock_redis)),
-            compactor: None,
-            agent_tracker: None,
-        });
+        .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
@@ -95,11 +119,7 @@ async fn test_index_endpoint_success() {
 
     let app = Router::new()
         .route("/index", post(index_handler))
-        .with_state(AppState {
-            redis_ops: Arc::new(Mutex::new(mock_redis)),
-            compactor: None,
-            agent_tracker: None,
-        });
+        .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
@@ -129,11 +149,7 @@ async fn test_index_endpoint_with_headers() {
 
     let app = Router::new()
         .route("/index", post(index_handler))
-        .with_state(AppState {
-            redis_ops: Arc::new(Mutex::new(mock_redis)),
-            compactor: None,
-            agent_tracker: None,
-        });
+        .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
@@ -168,11 +184,7 @@ async fn test_index_endpoint_empty_body() {
 
     let app = Router::new()
         .route("/index", post(index_handler))
-        .with_state(AppState {
-            redis_ops: Arc::new(Mutex::new(mock_redis)),
-            compactor: None,
-            agent_tracker: None,
-        });
+        .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
@@ -198,11 +210,7 @@ async fn test_endpoints_not_found() {
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/index", post(index_handler))
-        .with_state(AppState {
-            redis_ops: Arc::new(Mutex::new(mock_redis)),
-            compactor: None,
-            agent_tracker: None,
-        });
+        .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
@@ -221,11 +229,7 @@ async fn test_compact_endpoint_no_compactor() {
 
     let app = Router::new()
         .route("/compact", post(compact_handler))
-        .with_state(AppState {
-            redis_ops: Arc::new(Mutex::new(mock_redis)),
-            compactor: None,
-            agent_tracker: None,
-        });
+        .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
 
@@ -236,4 +240,85 @@ async fn test_compact_endpoint_no_compactor() {
     let json_response: Value = response.json();
     assert_eq!(json_response["status"], "error");
     assert_eq!(json_response["message"], "Compactor not available");
+}
+
+// ---------------------------------------------------------------------------
+// /index auth tests
+// ---------------------------------------------------------------------------
+
+/// When index_auth_enabled=false (the default), requests pass through without
+/// an Authorization header — existing behaviour must not regress.
+#[tokio::test]
+async fn test_index_auth_disabled_passes_without_header() {
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| Ok(1));
+
+    let app = Router::new()
+        .route("/index", post(index_handler))
+        .with_state(make_state(mock_redis));
+
+    let server = TestServer::new(app);
+    let response = server
+        .post("/index")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::OK);
+}
+
+/// When index_auth_enabled=true and no DB pool is configured the handler must
+/// fail closed and return 401 — no credentials should sneak through.
+#[tokio::test]
+async fn test_index_auth_enabled_no_db_pool_returns_401() {
+    let mock_redis = MockRedisOpsImpl::new();
+
+    let app = Router::new()
+        .route("/index", post(index_handler))
+        .with_state(make_state_auth_no_db(mock_redis, "secret"));
+
+    let server = TestServer::new(app);
+    let response = server
+        .post("/index")
+        .add_header("authorization", "Bearer sometoken")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+}
+
+/// Missing Authorization header when auth is enabled → 401.
+#[tokio::test]
+async fn test_index_auth_enabled_missing_header_returns_401() {
+    let mock_redis = MockRedisOpsImpl::new();
+
+    let app = Router::new()
+        .route("/index", post(index_handler))
+        .with_state(make_state_auth_no_db(mock_redis, "secret"));
+
+    let server = TestServer::new(app);
+    let response = server
+        .post("/index")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+}
+
+/// Non-Bearer Authorization header (e.g. Basic) when auth is enabled → 401.
+#[tokio::test]
+async fn test_index_auth_enabled_non_bearer_header_returns_401() {
+    let mock_redis = MockRedisOpsImpl::new();
+
+    let app = Router::new()
+        .route("/index", post(index_handler))
+        .with_state(make_state_auth_no_db(mock_redis, "secret"));
+
+    let server = TestServer::new(app);
+    let response = server
+        .post("/index")
+        .add_header("authorization", "Basic dXNlcjpwYXNz")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
 }
