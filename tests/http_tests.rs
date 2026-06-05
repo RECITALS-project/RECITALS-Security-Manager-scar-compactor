@@ -5,7 +5,8 @@ use axum::{
 };
 use axum_test::TestServer;
 use compactor::{
-    compact_handler, health_handler, index_handler, memory_handler, ready_handler, AppState,
+    compact_handler, health_handler, index_handler, legacy_index_handler, memory_handler,
+    ready_handler, AppState,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -118,7 +119,7 @@ async fn test_index_endpoint_success() {
     mock_redis.expect_lpush().returning(|_, _| Ok(1));
 
     let app = Router::new()
-        .route("/index", post(index_handler))
+        .route("/index", post(legacy_index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
@@ -148,7 +149,7 @@ async fn test_index_endpoint_with_headers() {
     mock_redis.expect_lpush().returning(|_, _| Ok(1));
 
     let app = Router::new()
-        .route("/index", post(index_handler))
+        .route("/index", post(legacy_index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
@@ -183,7 +184,7 @@ async fn test_index_endpoint_empty_body() {
     mock_redis.expect_lpush().returning(|_, _| Ok(1));
 
     let app = Router::new()
-        .route("/index", post(index_handler))
+        .route("/index", post(legacy_index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
@@ -209,7 +210,7 @@ async fn test_endpoints_not_found() {
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
-        .route("/index", post(index_handler))
+        .route("/index", post(legacy_index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
@@ -254,7 +255,7 @@ async fn test_index_auth_disabled_passes_without_header() {
     mock_redis.expect_lpush().returning(|_, _| Ok(1));
 
     let app = Router::new()
-        .route("/index", post(index_handler))
+        .route("/index", post(legacy_index_handler))
         .with_state(make_state(mock_redis));
 
     let server = TestServer::new(app);
@@ -273,7 +274,7 @@ async fn test_index_auth_enabled_no_db_pool_returns_401() {
     let mock_redis = MockRedisOpsImpl::new();
 
     let app = Router::new()
-        .route("/index", post(index_handler))
+        .route("/index", post(legacy_index_handler))
         .with_state(make_state_auth_no_db(mock_redis, "secret"));
 
     let server = TestServer::new(app);
@@ -292,7 +293,7 @@ async fn test_index_auth_enabled_missing_header_returns_401() {
     let mock_redis = MockRedisOpsImpl::new();
 
     let app = Router::new()
-        .route("/index", post(index_handler))
+        .route("/index", post(legacy_index_handler))
         .with_state(make_state_auth_no_db(mock_redis, "secret"));
 
     let server = TestServer::new(app);
@@ -310,7 +311,7 @@ async fn test_index_auth_enabled_non_bearer_header_returns_401() {
     let mock_redis = MockRedisOpsImpl::new();
 
     let app = Router::new()
-        .route("/index", post(index_handler))
+        .route("/index", post(legacy_index_handler))
         .with_state(make_state_auth_no_db(mock_redis, "secret"));
 
     let server = TestServer::new(app);
@@ -321,4 +322,192 @@ async fn test_index_auth_enabled_non_bearer_header_returns_401() {
         .await;
 
     assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+}
+
+// ---------------------------------------------------------------------------
+// POST /index/{index_name} tests
+// ---------------------------------------------------------------------------
+
+fn make_named_index_app(redis: MockRedisOpsImpl) -> Router {
+    Router::new()
+        .route("/index/{index_name}", post(index_handler))
+        .with_state(make_state(redis))
+}
+
+fn make_named_index_app_auth(redis: MockRedisOpsImpl, secret: &str) -> Router {
+    Router::new()
+        .route("/index/{index_name}", post(index_handler))
+        .with_state(make_state_auth_no_db(redis, secret))
+}
+
+#[tokio::test]
+async fn test_named_index_success() {
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| Ok(1));
+
+    let server = TestServer::new(make_named_index_app(mock_redis));
+    let response = server
+        .post("/index/my-index")
+        .bytes(axum::body::Bytes::from(b"payload".to_vec()))
+        .add_header("x-real-ip", "10.0.0.1")
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::OK);
+    assert!(response.text().contains("Indexed"));
+}
+
+#[tokio::test]
+async fn test_named_index_with_underscore_and_dash() {
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| Ok(1));
+
+    let server = TestServer::new(make_named_index_app(mock_redis));
+    let response = server
+        .post("/index/my_index-v2")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_named_index_invalid_name_dot() {
+    let mock_redis = MockRedisOpsImpl::new();
+
+    let server = TestServer::new(make_named_index_app(mock_redis));
+    let response = server
+        .post("/index/my.index")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_named_index_invalid_name_slash() {
+    let mock_redis = MockRedisOpsImpl::new();
+
+    // axum will treat "a/b" as two path segments and return 404
+    let server = TestServer::new(make_named_index_app(mock_redis));
+    let response = server
+        .post("/index/a/b")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_named_index_invalid_name_special_chars() {
+    let mock_redis = MockRedisOpsImpl::new();
+
+    let server = TestServer::new(make_named_index_app(mock_redis));
+    let response = server
+        .post("/index/bad%40name")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_named_index_auth_disabled_no_header() {
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| Ok(1));
+
+    let server = TestServer::new(make_named_index_app(mock_redis));
+    let response = server
+        .post("/index/events")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_named_index_auth_enabled_no_db_returns_401() {
+    let mock_redis = MockRedisOpsImpl::new();
+
+    let server = TestServer::new(make_named_index_app_auth(mock_redis, "secret"));
+    let response = server
+        .post("/index/events")
+        .add_header("authorization", "Bearer sometoken")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_named_index_auth_enabled_missing_header_returns_401() {
+    let mock_redis = MockRedisOpsImpl::new();
+
+    let server = TestServer::new(make_named_index_app_auth(mock_redis, "secret"));
+    let response = server
+        .post("/index/events")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+}
+
+// ---------------------------------------------------------------------------
+// Legacy POST /index tests (backward compat)
+// ---------------------------------------------------------------------------
+
+fn make_legacy_index_app(redis: MockRedisOpsImpl) -> Router {
+    Router::new()
+        .route("/index", post(legacy_index_handler))
+        .with_state(make_state(redis))
+}
+
+#[tokio::test]
+async fn test_legacy_index_success_with_metago_header() {
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| Ok(1));
+
+    let server = TestServer::new(make_legacy_index_app(mock_redis));
+    let response = server
+        .post("/index")
+        .bytes(axum::body::Bytes::from(b"payload".to_vec()))
+        .add_header("metago-index", "chimera-index")
+        .add_header("x-real-ip", "10.0.0.1")
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::OK);
+    assert!(response.text().contains("Indexed"));
+}
+
+#[tokio::test]
+async fn test_legacy_index_success_without_metago_header() {
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| Ok(1));
+
+    let server = TestServer::new(make_legacy_index_app(mock_redis));
+    let response = server
+        .post("/index")
+        .bytes(axum::body::Bytes::from(b"payload".to_vec()))
+        .await;
+
+    // Falls back to "unknown" — still accepted
+    assert_eq!(response.status_code(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_legacy_index_redis_failure_returns_500() {
+    let mut mock_redis = MockRedisOpsImpl::new();
+    mock_redis.expect_lpush().returning(|_, _| {
+        Err(redis::RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        )))
+    });
+
+    let server = TestServer::new(make_legacy_index_app(mock_redis));
+    let response = server
+        .post("/index")
+        .bytes(axum::body::Bytes::from(b"data".to_vec()))
+        .await;
+
+    assert_eq!(response.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
 }
