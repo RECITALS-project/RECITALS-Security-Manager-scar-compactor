@@ -283,30 +283,82 @@ async fn check_index_auth(headers: &HeaderMap, state: &AppState, index_name: &st
     }
 }
 
-// HTTP endpoint handler for /index
+fn validate_index_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+}
+
+// HTTP endpoint handler for POST /index/{index_name}
 #[utoipa::path(
     post,
-    path = "/index",
+    path = "/index/{index_name}",
+    params(
+        ("index_name" = String, Path, description = "Target index name")
+    ),
     request_body(content = Vec<u8>, description = "Data to index", content_type = "application/octet-stream"),
     responses(
         (status = 200, description = "Data indexed successfully", body = String),
+        (status = 400, description = "Invalid index name", body = String),
+        (status = 401, description = "Unauthorized", body = String),
         (status = 500, description = "Internal server error", body = String)
     ),
     tag = "data"
 )]
 pub async fn index_handler(
     State(state): State<AppState>,
+    Path(index_name): Path<String>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
+    if !validate_index_name(&index_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid index name '{}': must be 1-128 alphanumeric, dash, or underscore characters", index_name),
+        );
+    }
+
+    do_index(state, &index_name, headers, body).await
+}
+
+// HTTP endpoint handler for POST /index (legacy — reads index name from metago-index header)
+#[utoipa::path(
+    post,
+    path = "/index",
+    request_body(content = Vec<u8>, description = "Data to index", content_type = "application/octet-stream"),
+    responses(
+        (status = 200, description = "Data indexed successfully", body = String),
+        (status = 401, description = "Unauthorized", body = String),
+        (status = 500, description = "Internal server error", body = String)
+    ),
+    tag = "data"
+)]
+pub async fn legacy_index_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let index_name = headers
+        .get("metago-index")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+
+    do_index(state, &index_name, headers, body).await
+}
+
+async fn do_index(
+    state: AppState,
+    index_name: &str,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> (StatusCode, String) {
     let start_time = chrono::Utc::now();
 
     // Auth check — only runs when index_auth_enabled = true
     if state.index_auth_enabled {
-        let index_name = headers
-            .get("metago-index")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("unknown");
         let authorized = check_index_auth(&headers, &state, index_name).await;
         if !authorized {
             return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());

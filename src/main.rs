@@ -39,8 +39,9 @@ use crate::bucket_info_store::run_initial_sync;
 use crate::compactor::FileCompactor;
 use crate::config::load_config;
 use crate::http_handlers::{
-    agent_handler, agents_handler, compact_handler, health_handler, index_handler, memory_handler,
-    ready_handler, version_handler, AgentDetailResponse, AgentListResponse, AppState,
+    agent_handler, agents_handler, compact_handler, health_handler, index_handler,
+    legacy_index_handler, memory_handler, ready_handler, version_handler, AgentDetailResponse,
+    AgentListResponse, AppState,
     CompactResponse, HealthResponse, ReadyResponse, RealRedisOps, VersionResponse,
 };
 use crate::memory_monitor::MemoryMonitor;
@@ -55,6 +56,7 @@ use std::sync::Mutex;
         http_handlers::memory_handler,
         http_handlers::compact_handler,
         http_handlers::index_handler,
+        http_handlers::legacy_index_handler,
         http_handlers::agents_handler,
         http_handlers::agent_handler,
     ),
@@ -116,7 +118,8 @@ async fn run_http_server(
 
     let app = Router::new()
         .merge(SwaggerUi::new("/docs").url("/api-docs/openapi.json", ApiDoc::openapi()))
-        .route("/index", post(index_handler))
+        .route("/index/{index_name}", post(index_handler))
+        .route("/index", post(legacy_index_handler))
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/version", get(version_handler))
