@@ -250,41 +250,27 @@ impl RedisClient {
         let schema_key = self.build_schema_key(index, bucket_id);
         let _: i32 = conn.del(&schema_key)?;
 
-        // Update metadata in index_metadata
-        let index_meta_key = self.build_index_meta_key(index);
-        let current_index_meta_hash: HashMap<String, String> = conn.hgetall(&index_meta_key)?;
-        let current = index_meta::IndexMeta::from_map(&current_index_meta_hash);
+        // Always recompute index metadata (time range + aggregates) from
+        // remaining buckets.  Recomputing from scratch is always correct
+        // and avoids drift from incremental updates.
+        let bucket_len = self.update_index_metadata(index)?;
 
-        // if bucket start_time is equal to current start_time, or none, force update index metadata
-        // if bucket end_time is equal to current end_time, or none, force update index metadata
-        if current.start_time.is_none()
-            || bucket_info.is_none()
-            || bucket_info.as_ref().unwrap().start_time <= current.start_time.unwrap()
-            || current.end_time.is_none()
-            || bucket_info.as_ref().unwrap().end_time >= current.end_time.unwrap()
-        {
-            // 3) Update the index metadata in Redis index_metadata:<host_id>:<index>
-            let bucket_len = self.update_index_metadata(index)?;
+        if bucket_len == 0 {
+            // If there are no bucket infos, delete index metadata and clean up
+            let index_metadata_key = self.build_index_meta_key(index);
+            let mut conn = self.get_connection()?;
 
-            if bucket_len == 0 {
-                // If there are no bucket infos, we can set start_time and end_time to None
-                let index_metadata_key = self.build_index_meta_key(index);
-                let mut conn = self.get_connection()?;
+            // delete index metadata
+            // 1) Remove the index metadata from Redis key index_metadata:<host_id>:<index>
+            let _: () = conn.del(index_metadata_key)?;
 
-                // delete index metadata
-                // 1) Remove the index metadata from Redis key index_metadata:<host_id>:<index>
-                let _: () = conn.del(index_metadata_key)?;
+            // 2) remove index from index list key index:<host_id>
+            let index_list_key = self.build_index_list_key();
+            let _: () = conn.srem(index_list_key, index)?;
 
-                // 2) remove index from index list key index:<host_id>
-                let index_list_key = self.build_index_list_key();
-                let _: () = conn.srem(index_list_key, index)?;
-
-                // Remove the index from the new index list key index_new:<host_id>
-                let index_new_key = self.build_index_new_key();
-                let _: () = conn.srem(index_new_key, index)?;
-
-                return Ok(());
-            }
+            // Remove the index from the new index list key index_new:<host_id>
+            let index_new_key = self.build_index_new_key();
+            let _: () = conn.srem(index_new_key, index)?;
         }
 
         Ok(())
@@ -327,29 +313,26 @@ impl RedisClient {
         // 3) Also add to index set to index:<host_id>
         let _: () = conn.sadd(self.build_index_list_key(), &bucket_info.index)?;
 
-        // update index metadata
+        // 4) Update index metadata (start/end time + aggregate counters)
         let index_meta_key = self.build_index_meta_key(&bucket_info.index);
         let current_index_meta_hash: HashMap<String, String> = conn.hgetall(&index_meta_key)?;
         let mut current = index_meta::IndexMeta::from_map(&current_index_meta_hash);
-        let mut changed = false;
 
-        // check if the bucket_info start_time is earlier than the current start_time
+        // Widen time range if the new bucket extends it
         if current.start_time.is_none() || bucket_info.start_time < current.start_time.unwrap() {
             current.start_time = Some(bucket_info.start_time);
-            changed = true;
         }
-
-        // check if the bucket_info end_time is later than the current end_time
         if current.end_time.is_none() || bucket_info.end_time > current.end_time.unwrap() {
             current.end_time = Some(bucket_info.end_time);
-            changed = true;
         }
 
-        if changed {
-            // 4) update the index metadata in Redis index_metadata:<host_id>:<index>
-            let items = current.to_vec();
-            let _: () = conn.hset_multiple(&index_meta_key, &items)?;
-        }
+        // Always increment aggregate counters for the newly added bucket
+        current.buckets += 1;
+        current.record_count += bucket_info.record_count as u64;
+        current.size_in_bytes += bucket_info.uncompressed_file_size;
+
+        let items = current.to_vec();
+        let _: () = conn.hset_multiple(&index_meta_key, &items)?;
 
         Ok(())
     }
@@ -367,9 +350,11 @@ impl RedisClient {
         Ok(bucket_infos)
     }
     /// Update the index metadata in Redis based on the bucket infos
-    /// This will calculate the new start_time and end_time based on the bucket infos
-    /// If there are no bucket infos, it will delete the index metadata
-    /// Return the number of buckets that remained after the update
+    /// This will calculate the new start_time, end_time, and aggregate
+    /// counters (buckets, record_count, size_in_bytes) from all current
+    /// bucket infos.  If there are no bucket infos, it will delete the
+    /// index metadata.  Return the number of buckets that remained after
+    /// the update.
     fn update_index_metadata(&self, index: &str) -> Result<usize> {
         let bucket_infos = self.get_bucket_infos(index)?;
 
@@ -377,9 +362,11 @@ impl RedisClient {
             return Ok(0);
         }
 
-        // calculate the new start_time and end_time
+        // calculate the new start_time, end_time, and aggregate counters
         let mut start_time = None;
         let mut end_time = None;
+        let mut total_record_count: u64 = 0;
+        let mut total_size_bytes: u64 = 0;
 
         for bucket_info in &bucket_infos {
             if start_time.is_none() || bucket_info.start_time < start_time.unwrap() {
@@ -388,14 +375,19 @@ impl RedisClient {
             if end_time.is_none() || bucket_info.end_time > end_time.unwrap() {
                 end_time = Some(bucket_info.end_time);
             }
+            total_record_count += bucket_info.record_count as u64;
+            total_size_bytes += bucket_info.uncompressed_file_size;
         }
 
         let index_metadata_key = self.build_index_meta_key(index);
         let mut conn = self.get_connection()?;
-        // create a tuple with start_time and end_time as hashmap
+        let bucket_count = bucket_infos.len() as u64;
         let index_meta = index_meta::IndexMeta {
             start_time,
             end_time,
+            record_count: total_record_count,
+            size_in_bytes: total_size_bytes,
+            buckets: bucket_count,
         };
 
         let _: () = conn.hset_multiple(index_metadata_key, &index_meta.to_vec())?;
